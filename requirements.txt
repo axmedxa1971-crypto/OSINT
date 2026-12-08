@@ -1,0 +1,13 @@
+customtkinter
+vk_api
+telethon
+pysocks
+beautifulsoup4
+pandas
+openpyxl
+python-docx
+msoffcrypto-tool
+pymorphy3
+pillow
+requests
+pyinstaller

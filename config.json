@@ -1,0 +1,79 @@
+{
+  "accounts": [
+    {
+      "token": "vk1.a.iQWAjGWa0OGq7S02_YtsPrZ62Y8Orm3-O68AssUSqRl8jZ7yKu03UFg5uif8WUYc8KsNR2Qw9ldoN7YRbEq4uX3Iw-IVKkl1ru8uHxpN5jvrwhgovui2ex8jYNfwXeoon8sU0BeQZSR3OWAYFQwhnQIBz6EgkDVhfynAiW8rhZFWqYauc8JfZGerXPxAx8EhzMwktKiSBTycChfi53ygqA",
+      "proxy": ""
+    }
+  ],
+  "city_id": 73,
+  "use_ocr": false,
+  "recheck_days": 7,
+  "min_trigger_weight": 10,
+  "search_delay_min": 4.0,
+  "search_delay_max": 6.5,
+  "max_search_per_run": 150,
+  "institution_group_ids": [
+    182534307,
+    60112582,
+    38582682,
+    47350356,
+    15755094,
+    24334785,
+    54767216
+  ],
+  "monitor_vk_comments_groups": [
+    60112582,
+    38582682,
+    47350356
+  ],
+  "toxic_vk_ids": [],
+  "staff_excel_path": "spisok.xlsx",
+  "excel_sheet_name": 0,
+  "excel_columns": {
+    "last_name": "Фамилия",
+    "first_name": "Имя",
+    "middle_name": "Отчество",
+    "birth_date": "Дата рождения",
+    "department": "Учреждение"
+  },
+  "dictionaries": {
+    "organizations_file": "dictionaries/organizations.txt",
+    "books_file": "dictionaries/books_materials.txt",
+    "keywords_file": "dictionaries/keywords_lemmas.txt",
+    "urls_file": "dictionaries/banned_urls.txt",
+    "stopwords_file": "dictionaries/channel_stopwords.txt",
+    "destructive_channels_file": "dictionaries/destructive_channels.txt"
+  },
+  "banned_group_ids": [],
+  "lemma_markers": [],
+  "regex_markers": [],
+  "telegram": {
+    "enabled": true,
+    "api_id": 2040,
+    "api_hash": "b18441a1ff607e10a989891a5462e627",
+    "proxies_file": "dictionaries/proxies.txt",
+    "use_only_private_proxies": true,
+    "auto_fetch_public_proxies": true,
+    "proxies": [
+      "socks5://27m7LM:y61rUW@163.198.212.103:8000"
+    ],
+    "fallback_web_parse": true,
+    "session_name": "tg_monitor_session",
+    "days_back": 7,
+    "min_trigger_weight": 10,
+    "check_staff_mentions": true,
+    "monitor_channels": [
+      "@krsk_chp",
+      "@krasnoyarsk_news24",
+      "@tvknew",
+      "@ngs24_krsk",
+      "@prmira_news",
+      "@borus_people",
+      "@krsk01",
+      "@norilsk_news",
+      "@achinsk_news",
+      "@kansk_news",
+      "@minusinsk_news"
+    ]
+  }
+}
