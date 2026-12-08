@@ -107,6 +107,25 @@ class DatabaseManager:
             except sqlite3.OperationalError:
                 pass
 
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_employees_unlinked_due
+            ON employees(last_checked_at, id) WHERE vk_user_id IS NULL
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_employees_linked_due
+            ON employees(last_checked_at, id) WHERE vk_user_id IS NOT NULL
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_findings_employee ON findings(employee_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_findings_detected ON findings(detected_at DESC, id DESC)")
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS scan_cursors (
+                platform TEXT NOT NULL,
+                channel_key TEXT NOT NULL,
+                last_id INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (platform, channel_key)
+            )
+        """)
         self.conn.commit()
 
     def _read_excel_in_memory(self, filepath: str, sheet_name=0, password: str = None) -> pd.DataFrame:
@@ -259,28 +278,48 @@ class DatabaseManager:
         cursor.execute("UPDATE employees SET total_risk_index = ? WHERE id = ?", (int(total_w), employee_id))
         self.conn.commit()
 
-    def get_known_vk_staff(self, recheck_days: int = 7) -> list[tuple]:
+    def count_due_vk_staff(self, recheck_days: int = 7, linked: bool = True) -> int:
         cursor = self.conn.cursor()
         cutoff = (datetime.now() - timedelta(days=recheck_days)).strftime("%Y-%m-%d %H:%M:%S")
-        cursor.execute("""
+        link_clause = "vk_user_id IS NOT NULL" if linked else "vk_user_id IS NULL"
+        return cursor.execute(f"""
+            SELECT COUNT(*) FROM employees
+            WHERE {link_clause}
+              AND (last_checked_at IS NULL OR last_checked_at < ?)
+        """, (cutoff,)).fetchone()[0]
+
+    def get_known_vk_staff(self, recheck_days: int = 7, limit: int | None = None) -> list[tuple]:
+        cursor = self.conn.cursor()
+        cutoff = (datetime.now() - timedelta(days=recheck_days)).strftime("%Y-%m-%d %H:%M:%S")
+        query = """
             SELECT id, full_name, vk_user_id, vk_match_score
             FROM employees
             WHERE vk_user_id IS NOT NULL
               AND (last_checked_at IS NULL OR last_checked_at < ?)
             ORDER BY last_checked_at ASC NULLS FIRST, id ASC
-        """, (cutoff,))
+        """
+        params: tuple = (cutoff,)
+        if limit is not None:
+            query += " LIMIT ?"
+            params += (max(1, int(limit)),)
+        cursor.execute(query, params)
         return cursor.fetchall()
 
-    def get_unlinked_staff_to_search(self, recheck_days: int = 7) -> list[tuple]:
+    def get_unlinked_staff_to_search(self, recheck_days: int = 7, limit: int | None = None) -> list[tuple]:
         cursor = self.conn.cursor()
         cutoff = (datetime.now() - timedelta(days=recheck_days)).strftime("%Y-%m-%d %H:%M:%S")
-        cursor.execute("""
+        query = """
             SELECT id, first_name, last_name, full_name, birth_date
             FROM employees
             WHERE vk_user_id IS NULL
               AND (last_checked_at IS NULL OR last_checked_at < ?)
             ORDER BY last_checked_at ASC NULLS FIRST, id ASC
-        """, (cutoff,))
+        """
+        params: tuple = (cutoff,)
+        if limit is not None:
+            query += " LIMIT ?"
+            params += (max(1, int(limit)),)
+        cursor.execute(query, params)
         return cursor.fetchall()
 
     def get_all_staff_index(self) -> dict:
@@ -295,6 +334,25 @@ class DatabaseManager:
         cursor = self.conn.cursor()
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cursor.execute("UPDATE employees SET last_checked_at = ? WHERE id = ?", (now_str, employee_id))
+        self.conn.commit()
+
+    def get_scan_cursor(self, platform: str, channel_key: str) -> int:
+        row = self.conn.execute(
+            "SELECT last_id FROM scan_cursors WHERE platform = ? AND channel_key = ?",
+            (platform, channel_key)
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def set_scan_cursor(self, platform: str, channel_key: str, last_id: int):
+        """Persist a high-water mark after a complete scan; never move it backwards."""
+        cursor = self.conn.cursor()
+        cursor.execute("""
+            INSERT INTO scan_cursors (platform, channel_key, last_id, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(platform, channel_key) DO UPDATE SET
+                last_id = MAX(scan_cursors.last_id, excluded.last_id),
+                updated_at = excluded.updated_at
+        """, (platform, channel_key, int(last_id), datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
         self.conn.commit()
 
     def get_new_subscriptions_delta(self, employee_id: int, vk_user_id: int, current_group_ids: set[int]) -> set[int]:

@@ -59,6 +59,15 @@ DEFAULT_CONFIG = {
     "banned_group_ids": [],
     "lemma_markers": [],
     "regex_markers": [],
+    "semantic_filter": {
+        "enabled": True,
+        "base_url": "http://127.0.0.1:11434",
+        "model": "qwen2.5:3b",
+        "auto_start_server": True,
+        "timeout_seconds": 45,
+        "min_irrelevant_confidence": 0.85,
+        "max_calls_per_run": 100
+    },
     "telegram": {
         "enabled": True,
         "api_id": 2040,
@@ -103,7 +112,6 @@ class AccountPool:
         self.config_path = config_path
         self.slots = []
         self.clients = []
-        self.search_blocked_until = []
         self.index = 0
         self.load_from_config(config)
 
@@ -121,7 +129,6 @@ class AccountPool:
 
         self.slots = new_slots
         self.clients = []
-        self.search_blocked_until = []
         for slot in self.slots:
             sess = requests.Session()
             if slot["proxy"]:
@@ -130,7 +137,6 @@ class AccountPool:
                     sess.proxies.update({"http": p_url, "https": p_url})
             vk_sess = vk_api.VkApi(token=slot["token"], session=sess)
             self.clients.append(vk_sess.get_api())
-            self.search_blocked_until.append(0.0)
         self.index = 0
 
     def check_live_controls(self):
@@ -154,26 +160,16 @@ class AccountPool:
         return len(self.clients) > 0
 
     def get_any_api(self):
+        """Return the active client without round-robin token rotation."""
         self.check_live_controls()
-        api = self.clients[self.index]
-        if len(self.clients) > 1:
-            self.index = (self.index + 1) % len(self.clients)
-        return api
+        return self.clients[self.index]
 
     def get_search_api(self):
+        """Use the selected client; rate-limit errors are handled by waiting, not account rotation."""
         self.check_live_controls()
-        now = time.time()
-        for offset in range(len(self.clients)):
-            idx = (self.index + offset) % len(self.clients)
-            if now >= self.search_blocked_until[idx]:
-                return idx, self.clients[idx]
-        return None, None
-
-    def mark_search_flood(self, idx: int, cooldown_sec: int = 3600):
-        self.search_blocked_until[idx] = time.time() + cooldown_sec
-        if len(self.clients) > 1:
-            self.index = (idx + 1) % len(self.clients)
-        self.log(f"[!] На аккаунте #{idx + 1} сработал лимит users.search. Переключаюсь на следующий токен...")
+        if not self.clients:
+            return None, None
+        return self.index, self.clients[self.index]
 
 
 def is_excel_encrypted(filepath: str) -> bool:
@@ -250,6 +246,22 @@ def interruptible_sleep(seconds: float, stop_event=None):
         if stop_event.is_set():
             return
         time.sleep(min(0.15, end_time - time.time()))
+
+
+def vk_rate_limit_backoff(error, retry_number: int) -> float | None:
+    """Return a bounded wait for VK throttling errors; never switch accounts to evade a limit."""
+    base_delays = {6: 2.0, 9: 60.0, 29: 60.0}
+    code = getattr(error, "code", None)
+    if code not in base_delays:
+        return None
+    retry_after = getattr(error, "retry_after", None)
+    if retry_after is not None:
+        try:
+            return min(900.0, max(1.0, float(retry_after)))
+        except (TypeError, ValueError):
+            pass
+    base = base_delays[code]
+    return min(900.0, base * (2 ** max(0, retry_number - 1))) + random.uniform(0.0, 1.5)
 
 
 def harvest_ids_from_institution_groups(db: DatabaseManager, pool: AccountPool, config: dict,
@@ -347,11 +359,13 @@ def scan_vk_public_comments_and_likes(vk, db: DatabaseManager, analyzer: Content
                                 emp_id, full_name = vk_map[from_id]
                                 c_text = c.get("text", "")
                                 c_w, c_hits, c_cat, c_sev = analyzer.evaluate_text(c_text)
-                                # Срабатывает, если сам комментарий деструктивный ИЛИ сотрудник комментирует деструктивный пост
-                                if c_w >= min_weight or p_weight >= min_weight:
-                                    final_cat = c_cat if c_w >= min_weight else p_cat
-                                    final_sev = c_sev if c_w >= min_weight else p_sev
-                                    final_w = max(c_w, p_weight)
+                                # Не трактуем нейтральный «спасибо/согласен» как сигнал
+                                # только из-за текста родительского поста: комментарий
+                                # должен сам пройти порог релевантности.
+                                if c_w >= min_weight:
+                                    final_cat = c_cat
+                                    final_sev = c_sev
+                                    final_w = c_w
                                     event_uid = f"vk_comm_{owner_id}_{post_id}_{c['id']}"
                                     ev_path = save_evidence_bundle(full_name, event_uid, c, category=final_cat)
                                     comm_url = f"https://vk.com/wall{owner_id}_{post_id}?reply={c['id']}"
@@ -566,7 +580,7 @@ def run_vk_monitoring(db: DatabaseManager, analyzer: ContentAnalyzer, config: di
     min_weight = config.get("min_trigger_weight", 10)
     delay_min = config.get("search_delay_min", 4.0)
     delay_max = config.get("search_delay_max", 6.5)
-    max_search = config.get("max_search_per_run", 150)
+    max_search = max(1, int(config.get("max_search_per_run", 150)))
     banned_group_ids = set(config.get("banned_group_ids", []))
     toxic_vk_ids = set(int(x) for x in config.get("toxic_vk_ids", []) if str(x).isdigit())
 
@@ -574,12 +588,16 @@ def run_vk_monitoring(db: DatabaseManager, analyzer: ContentAnalyzer, config: di
     if stop_event and stop_event.is_set():
         return
 
-    known_staff = db.get_known_vk_staff(recheck_days=recheck_days)
+    known_due = db.count_due_vk_staff(recheck_days=recheck_days, linked=True)
+    known_staff = db.get_known_vk_staff(recheck_days=recheck_days, limit=max_search)
     if known_staff:
-        log_fn(f"[VK-Прямой] Проверка {len(known_staff)} привязанных досье (стена + подписки + граф друзей)...")
+        log_fn(
+            f"[VK-Прямой] Пакет досье: {len(known_staff)} из {known_due} ожидающих "
+            f"(лимит {max_search} за запуск)."
+        )
         for idx, (emp_id, full_name, vk_user_id, match_score) in enumerate(known_staff, start=1):
             if stop_event and stop_event.is_set():
-                log_fn("[VK-Прямой] Остановлено пользователем.")
+                log_fn("[VK-Прямой] Остановлено пользователем; необработанные записи останутся в очереди.")
                 return
             if progress_fn:
                 progress_fn(idx, len(known_staff), f"VK досье: {full_name.title()}")
@@ -598,14 +616,24 @@ def run_vk_monitoring(db: DatabaseManager, analyzer: ContentAnalyzer, config: di
             stop_event=stop_event, log_fn=log_fn, finding_fn=finding_fn
         )
 
-    unlinked_staff = db.get_unlinked_staff_to_search(recheck_days=recheck_days)
-    total = len(unlinked_staff)
-    if total == 0:
-        log_fn("[VK-Поиск] Все сотрудники проверены или уже привязаны по ID.")
+    unlinked_total = db.count_due_vk_staff(recheck_days=recheck_days, linked=False)
+    unlinked_staff = db.get_unlinked_staff_to_search(recheck_days=recheck_days, limit=max_search)
+    target_limit = len(unlinked_staff)
+    if target_limit == 0:
+        known_remaining = max(0, known_due - len(known_staff))
+        if known_remaining:
+            log_fn(
+                f"[VK-Поиск] Новых записей нет; в очереди осталось {known_remaining} "
+                "привязанных досье — продолжение в следующем запуске."
+            )
+        else:
+            log_fn("[VK-Поиск] Все сотрудники проверены или уже привязаны по ID.")
         return
 
-    target_limit = min(total, max_search)
-    log_fn(f"[VK-Поиск] В очереди на первичный поиск: {total} чел. (лимит за проход: {target_limit}).")
+    log_fn(
+        f"[VK-Поиск] В очереди: {unlinked_total} чел.; обрабатываю пакет "
+        f"{target_limit} (лимит за запуск: {max_search})."
+    )
     searches_done = 0
 
     for idx, (emp_id, first_name, last_name, full_name, birth_date) in enumerate(unlinked_staff, start=1):
@@ -626,31 +654,55 @@ def run_vk_monitoring(db: DatabaseManager, analyzer: ContentAnalyzer, config: di
 
         query_name = f"{first_name} {last_name}"
         search_res = None
+        rate_limit_attempts = 0
+        rate_limit_exhausted = False
 
         while True:
             if stop_event and stop_event.is_set():
                 return
-            acc_idx, vk = pool.get_search_api()
+            if searches_done >= max_search:
+                rate_limit_exhausted = rate_limit_attempts > 0
+                log_fn(
+                    "[VK-Поиск] Лимит users.search за запуск исчерпан; "
+                    + ("продолжение оставлено на следующий запуск." if rate_limit_exhausted else "")
+                )
+                break
+            _, vk = pool.get_search_api()
             if vk is None:
-                log_fn("[VK-Поиск] На всех токенах временно исчерпан суточный лимит users.search. Перехожу к Telegram.")
+                log_fn("[VK-Поиск] Нет доступного API-клиента; поиск приостановлен.")
                 return
 
             try:
                 log_fn(f"[Поиск {idx}/{target_limit}] {full_name.title()}...")
+                searches_done += 1
                 search_res = vk.users.search(
                     q=query_name, city=city_id, fields="bdate,city,domain,is_closed", count=10
                 )
-                searches_done += 1
                 interruptible_sleep(random.uniform(delay_min, delay_max), stop_event)
                 break
             except vk_api.exceptions.ApiError as e:
-                if e.code == 9:
-                    pool.mark_search_flood(acc_idx, cooldown_sec=3600)
-                else:
-                    log_fn(f"Ошибка API при поиске {full_name.title()}: {e}")
-                    break
+                retry_delay = vk_rate_limit_backoff(e, rate_limit_attempts + 1)
+                if retry_delay is not None:
+                    if rate_limit_attempts >= 3:
+                        log_fn(
+                            f"[VK-Поиск] VK продолжает ограничивать запросы (код {e.code}); "
+                            "останавливаю очередь до следующего запуска, не переключая аккаунт."
+                        )
+                        rate_limit_exhausted = True
+                        break
+                    rate_limit_attempts += 1
+                    log_fn(
+                        f"[VK-Поиск] Ограничение частоты (код {e.code}); "
+                        f"повтор через {retry_delay:.0f} сек. ({rate_limit_attempts}/3)."
+                    )
+                    interruptible_sleep(retry_delay, stop_event)
+                    continue
+                log_fn(f"Ошибка API при поиске {full_name.title()}: {e}")
+                break
 
         if search_res is None:
+            if rate_limit_exhausted:
+                return
             continue
 
         for user in search_res.get("items", []):

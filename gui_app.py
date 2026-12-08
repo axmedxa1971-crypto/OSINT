@@ -24,7 +24,8 @@ except ImportError:
 
 from db_manager import DatabaseManager
 from analyzer import ContentAnalyzer, CATEGORY_PRIORITY
-from telegram_scanner import TelegramMonitor, normalize_proxy_line, test_proxy_live
+from telegram_scanner import TelegramMonitor, normalize_proxy_line, mask_proxy_url, test_proxy_live
+from local_ai_filter import find_ollama_executable, install_ollama_model
 from dossier_exporter import export_employee_dossier_docx
 from scanner import (
     load_config,
@@ -137,18 +138,18 @@ def enable_universal_clipboard(root):
 
 
 class ModernMonitorApp:
-    # Современная палитра (Obsidian Dark + Slate Cards + Electric Blue & Emerald Accents)
-    C_BG = "#0B0F19"          # Основной фон окна
-    C_SIDEBAR = "#111827"     # Боковая навигация
-    C_CARD = "#161F30"        # Карточки и панели
-    C_CARD_ALT = "#1E293B"    # Вторичные поверхности / инпуты
-    C_BORDER = "#283548"      # Тонкие рамки карточек
-    C_TEXT = "#F8FAFC"        # Основной светлый текст
-    C_MUTED = "#94A3B8"       # Приглушенный текст
-    C_ACCENT = "#3B82F6"      # Основной синий акцент
-    C_ACCENT_HOVER = "#2563EB"
-    C_CYAN = "#0EA5E9"
-    C_CYAN_HOVER = "#0284C7"
+    # Минималистичная тёмная палитра с одним основным акцентом.
+    C_BG = "#0D0F12"
+    C_SIDEBAR = "#121519"
+    C_CARD = "#171B20"
+    C_CARD_ALT = "#1D2228"
+    C_BORDER = "#2A3038"
+    C_TEXT = "#F3F4F6"
+    C_MUTED = "#A1A8B1"
+    C_ACCENT = "#4F8EF7"
+    C_ACCENT_HOVER = "#3B78DF"
+    C_CYAN = C_ACCENT
+    C_CYAN_HOVER = C_ACCENT_HOVER
     C_GREEN = "#10B981"
     C_GREEN_HOVER = "#059669"
     C_AMBER = "#F59E0B"
@@ -160,9 +161,9 @@ class ModernMonitorApp:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("SENTINEL OSINT PRO v27 // Оперативно-аналитическая разведка (VK / Telegram / Граф связей)")
-        self.root.geometry("1400x840")
-        self.root.minsize(1200, 740)
+        self.root.title("OSINT УСБ — Ахмедханов И.М.")
+        self.root.geometry("1360x820")
+        self.root.minsize(1080, 700)
         self.root.configure(bg=self.C_BG)
 
         self.config_path = os.path.join(BASE_DIR, "config.json")
@@ -177,6 +178,10 @@ class ModernMonitorApp:
         self.current_page = "findings"
         self.nav_buttons = {}
         self.pages = {}
+        self.finding_page = 0
+        self.finding_page_size = 300
+        self.dossier_page = 0
+        self.dossier_page_size = 500
 
         enable_universal_clipboard(self.root)
         self._configure_ttk_tables()
@@ -196,50 +201,63 @@ class ModernMonitorApp:
 
         style.configure(
             "Modern.Treeview",
-            background="#111827",
-            foreground="#F1F5F9",
-            fieldbackground="#111827",
+            background=self.C_CARD,
+            foreground=self.C_TEXT,
+            fieldbackground=self.C_CARD,
             borderwidth=0,
-            rowheight=32,
+            rowheight=29,
             font=("Segoe UI", 9)
         )
         style.map(
             "Modern.Treeview",
-            background=[("selected", "#2563EB")],
+            background=[("selected", self.C_ACCENT)],
             foreground=[("selected", "#FFFFFF")]
         )
         style.configure(
             "Modern.Treeview.Heading",
-            background="#1E293B",
-            foreground="#94A3B8",
+            background=self.C_CARD_ALT,
+            foreground=self.C_MUTED,
             relief="flat",
             borderwidth=0,
             font=("Segoe UI", 9, "bold"),
-            padding=(8, 8)
+            padding=(8, 7)
         )
-        style.map("Modern.Treeview.Heading", background=[("active", "#283548")])
-
+        style.map("Modern.Treeview.Heading", background=[("active", self.C_BORDER)])
+        style.configure(
+            "TCombobox",
+            fieldbackground=self.C_CARD_ALT,
+            background=self.C_CARD_ALT,
+            foreground=self.C_TEXT,
+            arrowcolor=self.C_MUTED,
+            padding=5
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", self.C_CARD_ALT)],
+            foreground=[("readonly", self.C_TEXT)]
+        )
         style.configure(
             "Dark.Vertical.TScrollbar",
-            background="#1E293B",
-            troughcolor="#0B0F19",
-            bordercolor="#0B0F19",
-            arrowcolor="#94A3B8"
+            background=self.C_CARD_ALT,
+            troughcolor=self.C_BG,
+            bordercolor=self.C_BG,
+            arrowcolor=self.C_MUTED
         )
         style.configure(
             "Dark.Horizontal.TScrollbar",
-            background="#1E293B",
-            troughcolor="#0B0F19",
-            bordercolor="#0B0F19",
-            arrowcolor="#94A3B8"
+            background=self.C_CARD_ALT,
+            troughcolor=self.C_BG,
+            bordercolor=self.C_BG,
+            arrowcolor=self.C_MUTED
         )
+        style.configure("Horizontal.TProgressbar", troughcolor=self.C_CARD_ALT, background=self.C_ACCENT)
 
-    def _make_btn(self, parent, text, command, bg, hover, fg="#FFFFFF", width=None, height=34, font=("Segoe UI", 9, "bold")):
+    def _make_btn(self, parent, text, command, bg, hover, fg="#FFFFFF", width=None, height=32, font=("Segoe UI", 9, "bold")):
         if HAS_CTK:
             kw = dict(
                 text=text, command=command,
                 fg_color=bg, hover_color=hover, text_color=fg,
-                corner_radius=8, height=height, font=font
+                corner_radius=6, height=height, font=font
             )
             if width:
                 kw["width"] = width
@@ -248,8 +266,10 @@ class ModernMonitorApp:
             btn = tk.Button(
                 parent, text=text, command=command,
                 bg=bg, fg=fg, activebackground=hover, activeforeground=fg,
-                relief=tk.FLAT, bd=0, padx=14, pady=6, cursor="hand2", font=font
+                relief=tk.FLAT, bd=0, padx=12, pady=5, cursor="hand2", font=font
             )
+            if width:
+                btn.configure(width=max(2, round(width / 8)))
             btn.bind("<Enter>", lambda e: btn.config(bg=hover) if btn["state"] != tk.DISABLED else None)
             btn.bind("<Leave>", lambda e: btn.config(bg=bg) if btn["state"] != tk.DISABLED else None)
             return btn
@@ -262,7 +282,7 @@ class ModernMonitorApp:
 
     def _build_layout(self):
         # === ЛЕВАЯ БОКОВАЯ ПАНЕЛЬ НАВИГАЦИИ ===
-        sidebar = tk.Frame(self.root, bg=self.C_SIDEBAR, width=240, highlightbackground=self.C_BORDER, highlightthickness=1)
+        sidebar = tk.Frame(self.root, bg=self.C_SIDEBAR, width=212, highlightbackground=self.C_BORDER, highlightthickness=1)
         sidebar.pack(side=tk.LEFT, fill=tk.Y)
         sidebar.pack_propagate(False)
 
@@ -272,14 +292,11 @@ class ModernMonitorApp:
 
         logo_row = tk.Frame(brand_box, bg=self.C_SIDEBAR)
         logo_row.pack(anchor=tk.W)
-        tk.Label(logo_row, text="◈", bg=self.C_SIDEBAR, fg=self.C_ACCENT, font=("Segoe UI", 18, "bold")).pack(side=tk.LEFT)
-        tk.Label(logo_row, text=" SENTINEL", bg=self.C_SIDEBAR, fg=self.C_TEXT, font=("Segoe UI", 14, "bold")).pack(side=tk.LEFT)
-        tk.Label(logo_row, text=" PRO", bg=self.C_SIDEBAR, fg=self.C_AMBER, font=("Segoe UI", 11, "bold")).pack(side=tk.LEFT, pady=(3, 0))
-
+        tk.Label(logo_row, text="OSINT УСБ", bg=self.C_SIDEBAR, fg=self.C_TEXT, font=("Segoe UI", 15, "bold")).pack(side=tk.LEFT)
         tk.Label(
-            brand_box, text="OSINT & SECURITY INTELLIGENCE",
-            bg=self.C_SIDEBAR, fg=self.C_MUTED, font=("Segoe UI", 8, "bold")
-        ).pack(anchor=tk.W, pady=(4, 0))
+            brand_box, text="МОНИТОРИНГ И АНАЛИТИКА",
+            bg=self.C_SIDEBAR, fg=self.C_MUTED, font=("Segoe UI", 8)
+        ).pack(anchor=tk.W, pady=(5, 0))
 
         tk.Frame(sidebar, bg=self.C_BORDER, height=1).pack(fill=tk.X, padx=14, pady=(0, 14))
 
@@ -288,13 +305,13 @@ class ModernMonitorApp:
         ).pack(anchor=tk.W, padx=20, pady=(0, 6))
 
         nav_items = [
-            ("findings", "🛡   Выявленные угрозы"),
-            ("dossier", "👤   Досье объектов"),
-            ("graph", "🕸   Граф связей (Maltego)"),
-            ("lookup", "🎯   Экспресс-пробив цели"),
-            ("analytics", "📈   Оперативная сводка"),
-            ("logs", "⌘   Журнал и трассировка"),
-            ("settings", "⚙   Конфигурация и прокси"),
+            ("findings", "Материалы"),
+            ("dossier", "Сотрудники"),
+            ("graph", "Связи"),
+            ("lookup", "Быстрый поиск"),
+            ("analytics", "Сводка"),
+            ("logs", "Журнал"),
+            ("settings", "Настройки"),
         ]
         nav_labels = dict(nav_items)
 
@@ -302,10 +319,10 @@ class ModernMonitorApp:
             lbl_txt = nav_labels[page_key]
             btn = tk.Button(
                 sidebar, text=lbl_txt, anchor=tk.W,
-                bg=self.C_SIDEBAR, fg="#CBD5E1",
-                activebackground="#1E293B", activeforeground="#FFFFFF",
-                relief=tk.FLAT, bd=0, padx=18, pady=11, cursor="hand2",
-                font=("Segoe UI", 10),
+                bg=self.C_SIDEBAR, fg="#D1D5DB",
+                activebackground=self.C_CARD_ALT, activeforeground="#FFFFFF",
+                relief=tk.FLAT, bd=0, padx=16, pady=9, cursor="hand2",
+                font=("Segoe UI", 9),
                 command=lambda k=page_key: self.switch_page(k)
             )
             btn.pack(fill=tk.X, padx=10, pady=2)
@@ -315,65 +332,64 @@ class ModernMonitorApp:
         bottom_card = tk.Frame(sidebar, bg=self.C_CARD, padx=14, pady=12, highlightbackground=self.C_BORDER, highlightthickness=1)
         bottom_card.pack(side=tk.BOTTOM, fill=tk.X, padx=12, pady=14)
 
-        tk.Label(bottom_card, text="СОСТОЯНИЕ ЯДРА", bg=self.C_CARD, fg=self.C_MUTED, font=("Segoe UI", 8, "bold")).pack(anchor=tk.W)
-        self.lbl_side_status = tk.Label(bottom_card, text="● Ожидание запуска", bg=self.C_CARD, fg=self.C_GREEN, font=("Segoe UI", 9, "bold"))
-        self.lbl_side_status.pack(anchor=tk.W, pady=(4, 2))
-        tk.Label(bottom_card, text="Версия сборки: v27.0 Enterprise", bg=self.C_CARD, fg="#64748B", font=("Segoe UI", 8)).pack(anchor=tk.W)
+        self.lbl_side_status = tk.Label(bottom_card, text="Готов к работе", bg=self.C_CARD, fg=self.C_GREEN, font=("Segoe UI", 9, "bold"))
+        self.lbl_side_status.pack(anchor=tk.W, pady=(0, 5))
+        tk.Label(bottom_card, text="Разработчик\nАхмедханов И.М.", bg=self.C_CARD, fg=self.C_MUTED, font=("Segoe UI", 8)).pack(anchor=tk.W)
 
         # === ПРАВАЯ РАБОЧАЯ ОБЛАСТЬ ===
         main_area = tk.Frame(self.root, bg=self.C_BG)
         main_area.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
         # 1. Верхняя панель управления (Action Toolbar)
-        toolbar = tk.Frame(main_area, bg=self.C_SIDEBAR, padx=18, pady=12, highlightbackground=self.C_BORDER, highlightthickness=1)
+        toolbar = tk.Frame(main_area, bg=self.C_CARD, padx=14, pady=9, highlightbackground=self.C_BORDER, highlightthickness=1)
         toolbar.pack(fill=tk.X, padx=14, pady=(12, 8))
 
-        left_btns = tk.Frame(toolbar, bg=self.C_SIDEBAR)
+        left_btns = tk.Frame(toolbar, bg=self.C_CARD)
         left_btns.pack(side=tk.LEFT)
 
         self.btn_scan_vk = self._make_btn(
-            left_btns, "🌐  Скан ВК", lambda: self.start_monitoring("vk"),
+            left_btns, "VK", lambda: self.start_monitoring("vk"),
             self.C_ACCENT, self.C_ACCENT_HOVER
         )
         self.btn_scan_vk.pack(side=tk.LEFT, padx=(0, 8))
 
         self.btn_scan_tg = self._make_btn(
-            left_btns, "✈  Скан Telegram", lambda: self.start_monitoring("tg"),
-            self.C_CYAN, self.C_CYAN_HOVER
+            left_btns, "Telegram", lambda: self.start_monitoring("tg"),
+            self.C_ACCENT, self.C_ACCENT_HOVER
         )
         self.btn_scan_tg.pack(side=tk.LEFT, padx=(0, 8))
 
         self.btn_start = self._make_btn(
-            left_btns, "▶  Полный скан (ВК + TG)", lambda: self.start_monitoring("all"),
-            self.C_GREEN, self.C_GREEN_HOVER
+            left_btns, "Полный запуск", lambda: self.start_monitoring("all"),
+            self.C_ACCENT, self.C_ACCENT_HOVER
         )
         self.btn_start.pack(side=tk.LEFT, padx=(0, 8))
 
         self.btn_stop = self._make_btn(
-            left_btns, "⏹  Остановить", self.stop_monitoring,
+            left_btns, "Стоп", self.stop_monitoring,
             self.C_RED, self.C_RED_HOVER
         )
         self.btn_stop.pack(side=tk.LEFT, padx=(0, 8))
         self._set_btn_enabled(self.btn_stop, False)
 
-        right_btns = tk.Frame(toolbar, bg=self.C_SIDEBAR)
+        right_btns = tk.Frame(toolbar, bg=self.C_CARD)
         right_btns.pack(side=tk.RIGHT)
 
         self.btn_switch_tok = self._make_btn(
-            right_btns, "🔄  Сменить токен ВК", self.switch_vk_token_now,
-            self.C_AMBER, self.C_AMBER_HOVER, fg="#0B0F19"
+            right_btns, "Токен", self.switch_vk_token_now,
+            self.C_CARD_ALT, self.C_BORDER
         )
         self.btn_switch_tok.pack(side=tk.LEFT, padx=(0, 8))
 
         self.btn_export = self._make_btn(
-            right_btns, "📊  Отчет Excel", self.export_excel_manual,
-            self.C_INDIGO, self.C_INDIGO_HOVER
+            right_btns, "Экспорт", self.export_excel_manual,
+            self.C_CARD_ALT, self.C_BORDER
         )
         self.btn_export.pack(side=tk.LEFT, padx=(0, 8))
 
         self.btn_open_folder = self._make_btn(
-            right_btns, "📁  Архивы", self.open_evidence_folder,
-            "#334155", "#475569"
+            right_btns, "Архив", self.open_evidence_folder,
+            self.C_CARD_ALT, self.C_BORDER
         )
         self.btn_open_folder.pack(side=tk.LEFT)
 
@@ -390,10 +406,10 @@ class ModernMonitorApp:
             "findings": tk.StringVar(value="0"),
         }
         kpi_specs = [
-            ("total", "СОТРУДНИКОВ В БАЗЕ", "#38BDF8", "Загружено из списка"),
-            ("vk", "ПРОФИЛЕЙ ВКОНТАКТЕ", "#3B82F6", "Привязано по ID / дате"),
-            ("tg", "АККАУНТОВ TELEGRAM", "#10B981", "Кросс-склейка ВК ↔ TG"),
-            ("findings", "ВЫЯВЛЕНО МАТЕРИАЛОВ", "#F59E0B", "Всего эпизодов в БД"),
+            ("total", "Сотрудники", self.C_ACCENT, "В базе"),
+            ("vk", "Профили VK", self.C_ACCENT, "Привязаны по ID"),
+            ("tg", "Telegram", self.C_GREEN, "Связанные аккаунты"),
+            ("findings", "Материалы", self.C_AMBER, "Записей в базе"),
         ]
         for idx, (k_key, k_title, accent_col, k_sub) in enumerate(kpi_specs):
             card = tk.Frame(kpi_row, bg=self.C_CARD, padx=16, pady=10, highlightbackground=self.C_BORDER, highlightthickness=1)
@@ -401,8 +417,8 @@ class ModernMonitorApp:
 
             top_k = tk.Frame(card, bg=self.C_CARD)
             top_k.pack(fill=tk.X)
-            tk.Label(top_k, text=k_title, bg=self.C_CARD, fg=self.C_MUTED, font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT)
-            tk.Label(top_k, text="●", bg=self.C_CARD, fg=accent_col, font=("Segoe UI", 10)).pack(side=tk.RIGHT)
+            tk.Label(top_k, text=k_title, bg=self.C_CARD, fg=self.C_MUTED, font=("Segoe UI", 9)).pack(side=tk.LEFT)
+            tk.Frame(top_k, bg=accent_col, width=7, height=7).pack(side=tk.RIGHT, padx=2, pady=3)
 
             tk.Label(card, textvariable=self.kpi_vars[k_key], bg=self.C_CARD, fg=self.C_TEXT, font=("Segoe UI", 20, "bold")).pack(anchor=tk.W, pady=(2, 0))
             tk.Label(card, text=k_sub, bg=self.C_CARD, fg="#64748B", font=("Segoe UI", 8)).pack(anchor=tk.W)
@@ -448,9 +464,9 @@ class ModernMonitorApp:
 
         for k, btn in self.nav_buttons.items():
             if k == page_key:
-                btn.config(bg="#1E293B", fg="#FFFFFF", font=("Segoe UI", 10, "bold"))
+                btn.config(bg=self.C_CARD_ALT, fg="#FFFFFF", font=("Segoe UI", 9, "bold"))
             else:
-                btn.config(bg=self.C_SIDEBAR, fg="#94A3B8", font=("Segoe UI", 10))
+                btn.config(bg=self.C_SIDEBAR, fg=self.C_MUTED, font=("Segoe UI", 9))
         if page_key == "graph":
             self.refresh_graph_view()
 
@@ -462,32 +478,44 @@ class ModernMonitorApp:
         # Фильтры
         f_bar = tk.Frame(page, bg=self.C_CARD_ALT, padx=12, pady=8)
         f_bar.pack(fill=tk.X, pady=(0, 10))
+        filter_row = tk.Frame(f_bar, bg=self.C_CARD_ALT)
+        filter_row.pack(fill=tk.X)
+        search_row = tk.Frame(f_bar, bg=self.C_CARD_ALT)
+        search_row.pack(fill=tk.X, pady=(6, 0))
 
-        tk.Label(f_bar, text="Категория:", bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Label(filter_row, text="Категория:", bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 6))
         self.var_filter_cat = tk.StringVar(value="Все категории")
-        self.cmb_cat = ttk.Combobox(f_bar, textvariable=self.var_filter_cat, values=["Все категории"] + CATEGORY_PRIORITY, state="readonly", width=27)
+        self.cmb_cat = ttk.Combobox(filter_row, textvariable=self.var_filter_cat, values=["Все категории"] + CATEGORY_PRIORITY, state="readonly", width=27)
         self.cmb_cat.pack(side=tk.LEFT, padx=(0, 10))
-        self.cmb_cat.bind("<<ComboboxSelected>>", lambda e: self.refresh_findings_table())
+        self.cmb_cat.bind("<<ComboboxSelected>>", lambda e: self._apply_finding_filters())
 
-        tk.Label(f_bar, text="Риск:", bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Label(filter_row, text="Риск:", bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 6))
         self.var_filter_sev = tk.StringVar(value="Оперативные (Высокий+Средний)")
-        self.cmb_sev = ttk.Combobox(f_bar, textvariable=self.var_filter_sev, values=["Оперативные (Высокий+Средний)", "Высокий", "Средний", "Информационный", "Все"], state="readonly", width=14)
+        self.cmb_sev = ttk.Combobox(filter_row, textvariable=self.var_filter_sev, values=["Оперативные (Высокий+Средний)", "Высокий", "Средний", "Информационный", "Все"], state="readonly", width=14)
         self.cmb_sev.pack(side=tk.LEFT, padx=(0, 10))
-        self.cmb_sev.bind("<<ComboboxSelected>>", lambda e: self.refresh_findings_table())
+        self.cmb_sev.bind("<<ComboboxSelected>>", lambda e: self._apply_finding_filters())
 
-        tk.Label(f_bar, text="Статус:", bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Label(filter_row, text="Статус:", bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 6))
         self.var_filter_status = tk.StringVar(value="Все")
-        self.cmb_status = ttk.Combobox(f_bar, textvariable=self.var_filter_status, values=["Все", "Новый", "В работе", "Подтверждено", "Ложное срабатывание"], state="readonly", width=18)
+        self.cmb_status = ttk.Combobox(filter_row, textvariable=self.var_filter_status, values=["Все", "Новый", "В работе", "Подтверждено", "Ложное срабатывание"], state="readonly", width=18)
         self.cmb_status.pack(side=tk.LEFT, padx=(0, 10))
-        self.cmb_status.bind("<<ComboboxSelected>>", lambda e: self.refresh_findings_table())
+        self.cmb_status.bind("<<ComboboxSelected>>", lambda e: self._apply_finding_filters())
 
-        tk.Label(f_bar, text="Поиск:", bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Label(search_row, text="Поиск:", bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 6))
         self.var_search_q = tk.StringVar()
-        ent_search = tk.Entry(f_bar, textvariable=self.var_search_q, bg="#0F172A", fg="#F8FAFC", insertbackground="#FFFFFF", relief=tk.FLAT, font=("Segoe UI", 9), width=22)
+        ent_search = tk.Entry(search_row, textvariable=self.var_search_q, bg="#0F172A", fg="#F8FAFC", insertbackground="#FFFFFF", relief=tk.FLAT, font=("Segoe UI", 9), width=22)
         ent_search.pack(side=tk.LEFT, padx=(0, 8), ipady=4)
-        ent_search.bind("<KeyRelease>", lambda e: self.refresh_findings_table())
+        ent_search.bind("<KeyRelease>", lambda e: self._apply_finding_filters())
 
-        self._make_btn(f_bar, "Сбросить", self._reset_filters, "#334155", "#475569", height=28, font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT)
+        self._make_btn(search_row, "Сбросить", self._reset_filters, self.C_CARD_ALT, self.C_BORDER, height=28, font=("Segoe UI", 8)).pack(side=tk.LEFT)
+        finding_pages = tk.Frame(filter_row, bg=self.C_CARD_ALT)
+        finding_pages.pack(side=tk.RIGHT)
+        self.lbl_findings_page = tk.Label(finding_pages, text="0 записей", bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 8))
+        self.lbl_findings_page.pack(side=tk.LEFT, padx=6)
+        self.btn_findings_prev = self._make_btn(finding_pages, "‹", lambda: self.change_findings_page(-1), self.C_CARD_ALT, self.C_BORDER, height=26, width=30, font=("Segoe UI", 10))
+        self.btn_findings_prev.pack(side=tk.LEFT, padx=2)
+        self.btn_findings_next = self._make_btn(finding_pages, "›", lambda: self.change_findings_page(1), self.C_CARD_ALT, self.C_BORDER, height=26, width=30, font=("Segoe UI", 10))
+        self.btn_findings_next.pack(side=tk.LEFT, padx=2)
 
         # Таблица
         tbl_wrap = tk.Frame(page, bg=self.C_CARD)
@@ -533,15 +561,15 @@ class ModernMonitorApp:
         self.tree.bind("<Button-3>", self._on_finding_right_click)
 
         self.tree_menu = tk.Menu(self.root, tearoff=0, bg="#1E293B", fg="#F8FAFC", activebackground="#2563EB", activeforeground="#FFFFFF")
-        self.tree_menu.add_command(label="🌐  Открыть ссылку в браузере", command=self._open_selected_finding_url)
-        self.tree_menu.add_command(label="📁  Открыть папку доказательств", command=self._on_tree_double_click)
-        self.tree_menu.add_command(label="📋  Копировать ссылку", command=self._copy_selected_finding_url)
+        self.tree_menu.add_command(label="Открыть ссылку", command=self._open_selected_finding_url)
+        self.tree_menu.add_command(label="Открыть папку материала", command=self._on_tree_double_click)
+        self.tree_menu.add_command(label="Копировать ссылку", command=self._copy_selected_finding_url)
         self.tree_menu.add_separator()
-        self.tree_menu.add_command(label="🚨  Статус: Подтверждено", command=lambda: self._set_selected_status("Подтверждено"))
-        self.tree_menu.add_command(label="🔎  Статус: В работе", command=lambda: self._set_selected_status("В работе"))
-        self.tree_menu.add_command(label="✖  Статус: Ложное срабатывание", command=lambda: self._set_selected_status("Ложное срабатывание"))
+        self.tree_menu.add_command(label="Статус: Подтверждено", command=lambda: self._set_selected_status("Подтверждено"))
+        self.tree_menu.add_command(label="Статус: В работе", command=lambda: self._set_selected_status("В работе"))
+        self.tree_menu.add_command(label="Статус: Ложное срабатывание", command=lambda: self._set_selected_status("Ложное срабатывание"))
         self.tree_menu.add_separator()
-        self.tree_menu.add_command(label="📄  Сформировать справку-досье (Word)", command=self._generate_docx_from_finding)
+        self.tree_menu.add_command(label="Сформировать справку Word", command=self._generate_docx_from_finding)
 
         # Нижний инспектор доказательств
         inspector = tk.Frame(page, bg=self.C_CARD_ALT, padx=10, pady=8, highlightbackground=self.C_BORDER, highlightthickness=1)
@@ -571,17 +599,17 @@ class ModernMonitorApp:
             ).pack(side=tk.LEFT, padx=(0, 6))
 
         self._make_btn(
-            act_bar, "🧹 Удалить ложные из БД", self._purge_false_positives_ui,
+            act_bar, "Удалить ложные", self._purge_false_positives_ui,
             "#334155", "#475569", height=28, font=("Segoe UI", 8, "bold")
         ).pack(side=tk.LEFT, padx=(6, 6))
 
         self._make_btn(
-            act_bar, "🌐 Открыть пост", self._open_selected_finding_url,
+            act_bar, "Открыть материал", self._open_selected_finding_url,
             self.C_ACCENT, self.C_ACCENT_HOVER, height=28, font=("Segoe UI", 8, "bold")
         ).pack(side=tk.LEFT, padx=(0, 6))
 
         self._make_btn(
-            act_bar, "📄  Справка-досье по объекту (Word)", self._generate_docx_from_finding,
+            act_bar, "Справка Word", self._generate_docx_from_finding,
             self.C_AMBER, self.C_AMBER_HOVER, fg="#0B0F19", height=30, font=("Segoe UI", 8, "bold")
         ).pack(side=tk.RIGHT)
 
@@ -592,26 +620,38 @@ class ModernMonitorApp:
 
         d_top = tk.Frame(page, bg=self.C_CARD_ALT, padx=12, pady=8)
         d_top.pack(fill=tk.X, pady=(0, 10))
+        d_search_row = tk.Frame(d_top, bg=self.C_CARD_ALT)
+        d_search_row.pack(fill=tk.X)
+        d_controls_row = tk.Frame(d_top, bg=self.C_CARD_ALT)
+        d_controls_row.pack(fill=tk.X, pady=(6, 0))
 
-        tk.Label(d_top, text="Поиск по ФИО:", bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 8))
+        tk.Label(d_search_row, text="Поиск по ФИО:", bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 8))
         self.var_dossier_q = tk.StringVar()
-        ent_dq = tk.Entry(d_top, textvariable=self.var_dossier_q, bg="#0F172A", fg="#F8FAFC", insertbackground="#FFFFFF", relief=tk.FLAT, font=("Segoe UI", 9), width=30)
+        ent_dq = tk.Entry(d_search_row, textvariable=self.var_dossier_q, bg="#0F172A", fg="#F8FAFC", insertbackground="#FFFFFF", relief=tk.FLAT, font=("Segoe UI", 9), width=30)
         ent_dq.pack(side=tk.LEFT, padx=(0, 12), ipady=4)
-        ent_dq.bind("<KeyRelease>", lambda e: self.refresh_dossier_table())
+        ent_dq.bind("<KeyRelease>", lambda e: self._apply_dossier_filters())
 
-        self.var_only_risk = tk.BooleanVar(value=True)
+        self.var_only_risk = tk.BooleanVar(value=False)
         chk = tk.Checkbutton(
-            d_top, text="Только объекты с риском или привязанными соцсетями",
-            variable=self.var_only_risk, command=self.refresh_dossier_table,
+            d_controls_row, text="Только записи с материалами или профилем",
+            variable=self.var_only_risk, command=self._apply_dossier_filters,
             bg=self.C_CARD_ALT, fg=self.C_TEXT, selectcolor="#0F172A", activebackground=self.C_CARD_ALT, activeforeground=self.C_TEXT,
             font=("Segoe UI", 9)
         )
         chk.pack(side=tk.LEFT)
 
         self._make_btn(
-            d_top, "📄  Справка-досье (DOCX)", self._generate_docx_from_dossier_tab,
-            self.C_AMBER, self.C_AMBER_HOVER, fg="#0B0F19", height=30
-        ).pack(side=tk.RIGHT)
+            d_controls_row, "Справка Word", self._generate_docx_from_dossier_tab,
+            self.C_CARD_ALT, self.C_BORDER, height=28, font=("Segoe UI", 8)
+        ).pack(side=tk.RIGHT, padx=(8, 0))
+        dossier_pages = tk.Frame(d_controls_row, bg=self.C_CARD_ALT)
+        dossier_pages.pack(side=tk.RIGHT)
+        self.lbl_dossier_page = tk.Label(dossier_pages, text="0 сотрудников", bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 8))
+        self.lbl_dossier_page.pack(side=tk.LEFT, padx=6)
+        self.btn_dossier_prev = self._make_btn(dossier_pages, "‹", lambda: self.change_dossier_page(-1), self.C_CARD_ALT, self.C_BORDER, height=26, width=30, font=("Segoe UI", 10))
+        self.btn_dossier_prev.pack(side=tk.LEFT, padx=2)
+        self.btn_dossier_next = self._make_btn(dossier_pages, "›", lambda: self.change_dossier_page(1), self.C_CARD_ALT, self.C_BORDER, height=26, width=30, font=("Segoe UI", 10))
+        self.btn_dossier_next.pack(side=tk.LEFT, padx=2)
 
         d_cols = ("emp_id", "risk_idx", "findings_cnt", "fio", "bdate", "dept", "vk", "closed", "last_seen", "tg", "status_vk")
         self.tree_dossier = ttk.Treeview(page, columns=d_cols, show="headings", selectmode="browse", style="Modern.Treeview")
@@ -706,8 +746,8 @@ class ModernMonitorApp:
         tok_left = tk.Frame(b_vk, bg=self.C_CARD_ALT)
         tok_left.grid(row=0, column=0, sticky=tk.NW, padx=(0, 10))
         tk.Label(tok_left, text="Токен(ы) ВК:", bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 9)).pack(anchor=tk.W)
-        self._make_btn(tok_left, "📋 Вставить из буфера", self._paste_vk_tokens_from_clipboard, self.C_ACCENT, self.C_ACCENT_HOVER, height=26, font=("Segoe UI", 8, "bold")).pack(anchor=tk.W, pady=(4, 3))
-        self._make_btn(tok_left, "🧹 Очистить", lambda: self.txt_vk_tokens.delete("1.0", tk.END), "#475569", "#64748B", height=24, font=("Segoe UI", 8)).pack(anchor=tk.W)
+        self._make_btn(tok_left, "Вставить из буфера", self._paste_vk_tokens_from_clipboard, self.C_ACCENT, self.C_ACCENT_HOVER, height=26, font=("Segoe UI", 8)).pack(anchor=tk.W, pady=(4, 3))
+        self._make_btn(tok_left, "Очистить", lambda: self.txt_vk_tokens.delete("1.0", tk.END), self.C_CARD_ALT, self.C_BORDER, height=24, font=("Segoe UI", 8)).pack(anchor=tk.W)
 
         self.txt_vk_tokens = tk.Text(b_vk, width=82, height=3, font=("Consolas", 9), bg="#0F172A", fg="#F8FAFC", insertbackground="#FFFFFF", relief=tk.FLAT)
         self.txt_vk_tokens.grid(row=0, column=1, sticky=tk.W, pady=(0, 6))
@@ -724,7 +764,7 @@ class ModernMonitorApp:
         self.var_comment_groups = tk.StringVar()
         styled_entry(b_vk, self.var_comment_groups, width=82).grid(row=3, column=1, sticky=tk.W, pady=(0, 5), ipady=3)
 
-        tk.Label(b_vk, text="Лимит / Порог веса:", bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 9)).grid(row=4, column=0, sticky=tk.W, padx=(0, 10))
+        tk.Label(b_vk, text="Размер пакета / порог:", bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 9)).grid(row=4, column=0, sticky=tk.W, padx=(0, 10))
         sub_vk = tk.Frame(b_vk, bg=self.C_CARD_ALT)
         sub_vk.grid(row=4, column=1, sticky=tk.W)
         self.var_max_search = tk.IntVar(value=150)
@@ -737,6 +777,11 @@ class ModernMonitorApp:
             sub_vk, text="OCR распознавание текста на фото", variable=self.var_use_ocr,
             bg=self.C_CARD_ALT, fg=self.C_TEXT, selectcolor="#0F172A", activebackground=self.C_CARD_ALT, activeforeground=self.C_TEXT
         ).pack(side=tk.LEFT)
+        tk.Label(
+            b_vk,
+            text="Пакетный лимит применяется и к новым поискам, и к перепроверке профилей; очередь продолжается при следующем запуске.",
+            bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 8), wraplength=760, justify=tk.LEFT
+        ).grid(row=5, column=1, sticky=tk.W, pady=(3, 0))
 
         # 3. Telegram & Proxy
         b_tg = make_section(page, "3. НАСТРОЙКИ TELEGRAM И ПРОКСИ-СЕРВЕРОВ")
@@ -762,9 +807,9 @@ class ModernMonitorApp:
         prx_left = tk.Frame(b_tg, bg=self.C_CARD_ALT)
         prx_left.grid(row=3, column=0, sticky=tk.NW, padx=(0, 10))
         tk.Label(prx_left, text="Прокси для TG:", bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 9)).pack(anchor=tk.W)
-        self._make_btn(prx_left, "📋 Вставить прокси", self._paste_proxies_from_clipboard, self.C_CYAN, self.C_CYAN_HOVER, height=26, font=("Segoe UI", 8, "bold")).pack(anchor=tk.W, pady=(4, 3))
-        self._make_btn(prx_left, "⚡ Проверить прокси", self._test_paid_proxies_ui, self.C_GREEN, self.C_GREEN_HOVER, height=26, font=("Segoe UI", 8, "bold")).pack(anchor=tk.W, pady=(0, 3))
-        self._make_btn(prx_left, "🧹 Очистить", lambda: self.txt_tg_proxies.delete("1.0", tk.END), "#475569", "#64748B", height=24, font=("Segoe UI", 8)).pack(anchor=tk.W)
+        self._make_btn(prx_left, "Вставить прокси", self._paste_proxies_from_clipboard, self.C_ACCENT, self.C_ACCENT_HOVER, height=26, font=("Segoe UI", 8)).pack(anchor=tk.W, pady=(4, 3))
+        self._make_btn(prx_left, "Проверить прокси", self._test_paid_proxies_ui, self.C_ACCENT, self.C_ACCENT_HOVER, height=26, font=("Segoe UI", 8)).pack(anchor=tk.W, pady=(0, 3))
+        self._make_btn(prx_left, "Очистить", lambda: self.txt_tg_proxies.delete("1.0", tk.END), self.C_CARD_ALT, self.C_BORDER, height=24, font=("Segoe UI", 8)).pack(anchor=tk.W)
 
         prx_right = tk.Frame(b_tg, bg=self.C_CARD_ALT)
         prx_right.grid(row=3, column=1, sticky=tk.W)
@@ -777,14 +822,41 @@ class ModernMonitorApp:
             variable=self.var_only_private_proxies, bg=self.C_CARD_ALT, fg=self.C_TEXT, selectcolor="#0F172A",
             activebackground=self.C_CARD_ALT, activeforeground=self.C_TEXT
         ).pack(anchor=tk.W, pady=(3, 0))
+        tk.Label(
+            prx_right,
+            text="Публичные SOCKS5-серверы добавляются как резерв; доступность и безопасность не гарантируются.",
+            bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 8), wraplength=570, justify=tk.LEFT
+        ).pack(anchor=tk.W, pady=(3, 0))
+
+        # 4. Local semantic review (text-only, no cloud provider)
+        b_ai = make_section(page, "4. ЛОКАЛЬНАЯ ИИ-ФИЛЬТРАЦИЯ ТЕКСТОВ")
+        self.var_semantic_filter = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            b_ai,
+            text="Включить второй этап локальной ИИ-проверки кандидатов",
+            variable=self.var_semantic_filter, bg=self.C_CARD_ALT, fg=self.C_TEXT,
+            selectcolor="#0F172A", activebackground=self.C_CARD_ALT,
+            activeforeground=self.C_TEXT
+        ).pack(anchor=tk.W)
+        tk.Label(
+            b_ai,
+            text="Ollama запускается автоматически, если установлена. Модель анализирует только текст; "
+                 "неуверенные ответы и недоступность Ollama не скрывают совпадения по правилам.",
+            bg=self.C_CARD_ALT, fg=self.C_MUTED, font=("Segoe UI", 8), wraplength=760, justify=tk.LEFT
+        ).pack(anchor=tk.W, pady=(3, 0))
+        self._make_btn(
+            b_ai, "⬇ Проверить Ollama / установить Qwen 2.5:3B",
+            self.setup_local_ai, self.C_CYAN, self.C_CYAN_HOVER,
+            height=30, font=("Segoe UI", 8, "bold")
+        ).pack(anchor=tk.W, pady=(6, 0))
 
         # Кнопки сохранения
         btm = tk.Frame(page, bg=self.C_CARD)
         btm.pack(fill=tk.X, pady=(4, 0))
 
         self._make_btn(btm, "💾  Сохранить настройки", self._save_settings_from_ui, self.C_GREEN, self.C_GREEN_HOVER, height=34).pack(side=tk.LEFT, padx=(0, 10))
-        self._make_btn(btm, "📝  База деструктивных каналов", self._open_destructive_channels_file, self.C_ACCENT, self.C_ACCENT_HOVER, height=34).pack(side=tk.LEFT, padx=(0, 10))
-        self._make_btn(btm, "🌐  Файл пула прокси (proxies.txt)", self._open_proxies_file, self.C_CYAN, self.C_CYAN_HOVER, height=34).pack(side=tk.LEFT)
+        self._make_btn(btm, "База каналов", self._open_destructive_channels_file, self.C_CARD_ALT, self.C_BORDER, height=32).pack(side=tk.LEFT, padx=(0, 8))
+        self._make_btn(btm, "Файл прокси", self._open_proxies_file, self.C_CARD_ALT, self.C_BORDER, height=32).pack(side=tk.LEFT)
 
     # --- СТРАНИЦА 3: ГРАФ СВЯЗЕЙ OSINT (MALTEGO STYLE) ---
     def _build_page_graph(self):
@@ -794,8 +866,8 @@ class ModernMonitorApp:
         g_top = tk.Frame(page, bg=self.C_CARD_ALT, padx=12, pady=8)
         g_top.pack(fill=tk.X, pady=(0, 8))
 
-        tk.Label(g_top, text="🕸 ВИЗУАЛИЗАЦИЯ И РЕЕСТР СВЯЗЕЙ (СУБЪЕКТ ↔ ПРОФИЛЬ ↔ ДЕСТРУКТИВНЫЙ РЕСУРС / КОНТАКТ)", bg=self.C_CARD_ALT, fg="#38BDF8", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
-        self._make_btn(g_top, "🔄 Обновить граф", self.refresh_graph_view, self.C_ACCENT, self.C_ACCENT_HOVER, height=28, font=("Segoe UI", 8, "bold")).pack(side=tk.RIGHT)
+        tk.Label(g_top, text="Связи сотрудников, профилей и ресурсов", bg=self.C_CARD_ALT, fg=self.C_TEXT, font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        self._make_btn(g_top, "Обновить", self.refresh_graph_view, self.C_CARD_ALT, self.C_BORDER, height=28, font=("Segoe UI", 8)).pack(side=tk.RIGHT)
 
         split = tk.Frame(page, bg=self.C_CARD)
         split.pack(fill=tk.BOTH, expand=True)
@@ -883,7 +955,7 @@ class ModernMonitorApp:
         page = tk.Frame(self.page_container, bg=self.C_CARD, padx=16, pady=16, highlightbackground=self.C_BORDER, highlightthickness=1)
         self.pages["lookup"] = page
 
-        tk.Label(page, text="🎯 ЭКСПРЕСС-РАЗВЕДКА ПО ОДНОМУ ОБЪЕКТУ (ВК + АНАЛИЗ СТЕНЫ И ПОДПИСОК)", bg=self.C_CARD, fg="#38BDF8", font=("Segoe UI", 11, "bold")).pack(anchor=tk.W)
+        tk.Label(page, text="Быстрый поиск по профилю VK", bg=self.C_CARD, fg=self.C_TEXT, font=("Segoe UI", 11, "bold")).pack(anchor=tk.W)
         tk.Label(page, text="Введите ФИО (например: Иванов Иван), ссылку vk.com/username или числовой ID ВКонтакте для мгновенной проверки:", bg=self.C_CARD, fg=self.C_MUTED, font=("Segoe UI", 9)).pack(anchor=tk.W, pady=(4, 12))
 
         bar = tk.Frame(page, bg=self.C_CARD_ALT, padx=12, pady=10)
@@ -894,7 +966,7 @@ class ModernMonitorApp:
         ent.pack(side=tk.LEFT, padx=(0, 10), ipady=5)
         ent.bind("<Return>", lambda e: self.run_express_lookup())
 
-        self._make_btn(bar, "🔍  Проверить объект", self.run_express_lookup, self.C_GREEN, self.C_GREEN_HOVER, height=34).pack(side=tk.LEFT)
+        self._make_btn(bar, "Проверить профиль", self.run_express_lookup, self.C_ACCENT, self.C_ACCENT_HOVER, height=32).pack(side=tk.LEFT)
 
         self.txt_lookup_out = tk.Text(page, bg="#0B0F19", fg="#E2E8F0", font=("Consolas", 10), wrap=tk.WORD, relief=tk.FLAT, padx=14, pady=12)
         self.txt_lookup_out.pack(fill=tk.BOTH, expand=True)
@@ -913,7 +985,9 @@ class ModernMonitorApp:
                 set(self.config.get("lemma_markers", [])),
                 self.config.get("regex_markers", []),
                 dict_paths=self.config.get("dictionaries", {}),
-                use_ocr=False
+                use_ocr=False,
+                semantic_filter_config=self.config.get("semantic_filter", {}),
+                log_fn=self.log_message
             )
             res = quick_single_target_osint(q, self.config, analyzer, log_fn=self.log_message)
             lines = [f"=== РЕЗУЛЬТАТ ЭКСПРЕСС-ПРОВЕРКИ: {q} ===\n"]
@@ -1001,11 +1075,20 @@ class ModernMonitorApp:
         self.refresh_analytics_dashboard()
         self.refresh_stats()
 
+    def _apply_finding_filters(self):
+        self.finding_page = 0
+        self.refresh_findings_table()
+
+    def change_findings_page(self, delta: int):
+        self.finding_page = max(0, self.finding_page + delta)
+        self.refresh_findings_table()
+
     def _reset_filters(self):
         self.var_filter_cat.set("Все категории")
         self.var_filter_sev.set("Все")
         self.var_filter_status.set("Все")
         self.var_search_q.set("")
+        self.finding_page = 0
         self.refresh_findings_table()
 
     def _set_selected_status(self, new_status: str):
@@ -1083,6 +1166,8 @@ class ModernMonitorApp:
         self.txt_tg_proxies.delete("1.0", tk.END)
         self.txt_tg_proxies.insert("1.0", "\n".join(tg.get("proxies", [])))
         self.var_only_private_proxies.set(bool(tg.get("use_only_private_proxies", False)))
+        semantic_filter = self.config.get("semantic_filter", {})
+        self.var_semantic_filter.set(bool(semantic_filter.get("enabled", True)))
 
     def _save_settings_from_ui(self):
         self.config["staff_excel_path"] = self.var_excel_path.get().strip()
@@ -1128,10 +1213,54 @@ class ModernMonitorApp:
         self.txt_tg_proxies.delete("1.0", tk.END)
         self.txt_tg_proxies.insert("1.0", "\n".join(prx_list))
 
+        semantic_filter = self.config.setdefault("semantic_filter", {})
+        semantic_filter.setdefault("base_url", "http://127.0.0.1:11434")
+        semantic_filter.setdefault("model", "qwen2.5:3b")
+        semantic_filter.setdefault("auto_start_server", True)
+        semantic_filter.setdefault("timeout_seconds", 45)
+        semantic_filter.setdefault("min_irrelevant_confidence", 0.95)
+        semantic_filter.setdefault("max_calls_per_run", 100)
+        semantic_filter["enabled"] = bool(self.var_semantic_filter.get())
+
         with open(self.config_path, "w", encoding="utf-8") as f:
             json.dump(self.config, f, ensure_ascii=False, indent=2)
 
         self.reload_tokens_event.set()
+
+    def setup_local_ai(self):
+        """Open Ollama download page if needed, otherwise pull the configured local model."""
+        ai_cfg = self.config.get("semantic_filter", {})
+        model = str(ai_cfg.get("model", "qwen2.5:3b"))
+        executable = find_ollama_executable()
+        if not executable:
+            if messagebox.askyesno(
+                "Ollama не найдена",
+                "Сначала установите Ollama для Windows. Открыть страницу загрузки?\n\n"
+                "После установки перезапустите приложение и нажмите эту кнопку снова."
+            ):
+                webbrowser.open("https://ollama.com/download")
+            return
+
+        if not messagebox.askyesno(
+            "Локальная модель",
+            f"Проверить и загрузить модель {model}? Для загрузки потребуются интернет и несколько ГБ свободного места.\n\n"
+            "Тексты постов останутся на этом компьютере."
+        ):
+            return
+
+        base_url = str(ai_cfg.get("base_url", "http://127.0.0.1:11434"))
+
+        def worker():
+            ok = install_ollama_model(model, base_url, log_fn=self.log_message)
+            title = "Модель готова" if ok else "Настройка не завершена"
+            message = (
+                f"Модель {model} установлена. Следующий запуск сканирования подключит её автоматически."
+                if ok else
+                "Не удалось установить модель. Подробности смотрите во вкладке журнала операций."
+            )
+            self.root.after(0, lambda: messagebox.showinfo(title, message))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _paste_vk_tokens_from_clipboard(self):
         try:
@@ -1157,7 +1286,7 @@ class ModernMonitorApp:
                 norm = normalize_proxy_line(raw)
                 ok, msg = test_proxy_live(norm, timeout=6.0)
                 status_icon = "✅" if ok else "❌"
-                results.append(f"{status_icon} {norm} -> {msg}")
+                results.append(f"{status_icon} {mask_proxy_url(norm)} -> {msg}")
             summary = "\n".join(results)
             self.root.after(0, lambda: messagebox.showinfo("Результат проверки прокси", summary))
 
@@ -1180,7 +1309,7 @@ class ModernMonitorApp:
             messagebox.showinfo(
                 "Смена токена ВК",
                 "Сейчас в настройках сохранен только 1 рабочий токен.\n\n"
-                "Добавьте еще токены во вкладке 'Настройки системы' через кнопку '📋 Вставить из буфера' и сохраните."
+                "Добавьте токены в разделе «Настройки» через кнопку «Вставить из буфера» и сохраните."
             )
             return
 
@@ -1249,6 +1378,7 @@ class ModernMonitorApp:
         return result_holder[0]
 
     def _poll_log_queue(self):
+        refresh_requested = False
         try:
             while True:
                 kind, payload = self.log_queue.get_nowait()
@@ -1265,11 +1395,14 @@ class ModernMonitorApp:
                         self.progress_var.set(ratio * 100.0)
                     self.lbl_status.config(text=text)
                 elif kind == "finding":
-                    self.refresh_all_views()
+                    refresh_requested = True
                 elif kind == "done":
                     self._on_worker_finished(payload)
+                    refresh_requested = False
         except queue.Empty:
             pass
+        if refresh_requested:
+            self.refresh_all_views()
         self.root.after(150, self._poll_log_queue)
 
     def refresh_stats(self):
@@ -1295,102 +1428,155 @@ class ModernMonitorApp:
             self.tree.delete(row)
 
         if not os.path.exists("monitor_state.db"):
+            self.lbl_findings_page.config(text="0 записей")
             return
 
+        conditions = []
+        params = []
         sel_cat = self.var_filter_cat.get()
         sel_sev = self.var_filter_sev.get()
         sel_status = self.var_filter_status.get()
-        search_q = self.var_search_q.get().strip().lower()
+        search_q = self.var_search_q.get().strip().casefold()
+
+        if sel_cat != "Все категории":
+            conditions.append("COALESCE(f.category, 'Прочие маркеры') = ?")
+            params.append(sel_cat)
+        if sel_sev == "Оперативные (Высокий+Средний)":
+            conditions.append("COALESCE(f.severity, 'Средний') IN ('Высокий', 'Средний')")
+        elif sel_sev != "Все":
+            conditions.append("COALESCE(f.severity, 'Средний') = ?")
+            params.append(sel_sev)
+        if sel_status != "Все":
+            conditions.append("COALESCE(f.status, 'Новый') = ?")
+            params.append(sel_status)
+        if search_q:
+            conditions.append("""(
+                casefold(COALESCE(e.full_name, '')) LIKE ? OR
+                casefold(COALESCE(e.department, '')) LIKE ? OR
+                casefold(COALESCE(f.matched_text, '')) LIKE ?
+            )""")
+            pattern = f"%{search_q}%"
+            params.extend((pattern, pattern, pattern))
+        where_sql = " WHERE " + " AND ".join(conditions) if conditions else ""
 
         try:
             conn = sqlite3.connect("monitor_state.db")
+            conn.create_function("casefold", 1, lambda value: (value or "").casefold())
             c = conn.cursor()
-            c.execute("""
+            total = c.execute(
+                f"SELECT COUNT(*) FROM findings f JOIN employees e ON f.employee_id=e.id{where_sql}",
+                params
+            ).fetchone()[0]
+            page_count = (total + self.finding_page_size - 1) // self.finding_page_size
+            self.finding_page = min(self.finding_page, max(0, page_count - 1))
+            offset = self.finding_page * self.finding_page_size
+            rows = c.execute(f"""
                 SELECT f.id, COALESCE(f.category, 'Прочие маркеры'), COALESCE(f.severity, 'Средний'),
                        COALESCE(f.status, 'Новый'), e.last_name, e.first_name, e.middle_name,
                        e.birth_date, e.department, f.risk_score,
                        f.source_type, f.source_url, f.matched_text, f.detected_at, f.evidence_path
-                FROM findings f
-                JOIN employees e ON f.employee_id = e.id
+                FROM findings f JOIN employees e ON f.employee_id = e.id
+                {where_sql}
                 ORDER BY f.detected_at DESC, f.id DESC
-            """)
-            rows = c.fetchall()
+                LIMIT ? OFFSET ?
+            """, (*params, self.finding_page_size, offset)).fetchall()
             conn.close()
 
-            for r in rows:
-                cat_val, sev_val, st_val = r[1], r[2], r[3]
-                fio = f"{r[4]} {r[5]} {r[6]}".strip().title()
-                dept = r[8] or ""
-
-                if sel_cat != "Все категории" and cat_val != sel_cat:
-                    continue
-                if sel_sev == "Оперативные (Высокий+Средний)":
-                    if sev_val not in ("Высокий", "Средний"):
-                        continue
-                elif sel_sev != "Все" and sev_val != sel_sev:
-                    continue
-                if sel_status != "Все" and st_val != sel_status:
-                    continue
-                if search_q and search_q not in fio.lower() and search_q not in dept.lower() and search_q not in (r[12] or "").lower():
-                    continue
-
-                row_tags = [r[14] or ""]
-                if st_val == "Ложное срабатывание":
-                    row_tags.append("false_pos")
-                elif sev_val == "Высокий":
-                    row_tags.append("high_risk")
-                elif sev_val == "Средний":
-                    row_tags.append("med_risk")
-
+            for row in rows:
+                finding_id, cat, severity, status = row[:4]
+                fio = f"{row[4]} {row[5]} {row[6]}".strip().title()
+                tags = [row[14] or ""]
+                if status == "Ложное срабатывание":
+                    tags.append("false_pos")
+                elif severity == "Высокий":
+                    tags.append("high_risk")
+                elif severity == "Средний":
+                    tags.append("med_risk")
                 self.tree.insert("", tk.END, values=(
-                    r[0], cat_val, sev_val, st_val, fio, r[7], dept, f"{r[9]}%", r[10], r[11], r[12], r[13]
-                ), tags=tuple(row_tags))
-        except Exception:
-            pass
+                    finding_id, cat, severity, status, fio, row[7], row[8] or "",
+                    f"{row[9]}%", row[10], row[11], row[12], row[13]
+                ), tags=tuple(tags))
+
+            if total:
+                first = offset + 1
+                last = min(offset + len(rows), total)
+                self.lbl_findings_page.config(text=f"{first}–{last} / {total}")
+            else:
+                self.lbl_findings_page.config(text="0 записей")
+            self._set_btn_enabled(self.btn_findings_prev, self.finding_page > 0)
+            self._set_btn_enabled(self.btn_findings_next, self.finding_page + 1 < page_count)
+        except Exception as exc:
+            self.log_message(f"[Интерфейс] Не удалось обновить список материалов: {type(exc).__name__}: {exc}")
+
+    def _apply_dossier_filters(self):
+        self.dossier_page = 0
+        self.refresh_dossier_table()
+
+    def change_dossier_page(self, delta: int):
+        self.dossier_page = max(0, self.dossier_page + delta)
+        self.refresh_dossier_table()
 
     def refresh_dossier_table(self):
         for row in self.tree_dossier.get_children():
             self.tree_dossier.delete(row)
 
         if not os.path.exists("monitor_state.db"):
+            self.lbl_dossier_page.config(text="0 сотрудников")
             return
 
-        q = self.var_dossier_q.get().strip().lower()
-        only_risk = self.var_only_risk.get()
+        conditions = []
+        params = []
+        query = self.var_dossier_q.get().strip().casefold()
+        if self.var_only_risk.get():
+            conditions.append("(COALESCE(e.total_risk_index, 0) > 0 OR e.vk_user_id IS NOT NULL OR e.tg_username IS NOT NULL OR e.tg_user_id IS NOT NULL)")
+        if query:
+            conditions.append("(casefold(COALESCE(e.full_name, '')) LIKE ? OR casefold(COALESCE(e.department, '')) LIKE ?)")
+            pattern = f"%{query}%"
+            params.extend((pattern, pattern))
+        where_sql = " WHERE " + " AND ".join(conditions) if conditions else ""
 
         try:
             conn = sqlite3.connect("monitor_state.db")
+            conn.create_function("casefold", 1, lambda value: (value or "").casefold())
             c = conn.cursor()
-            c.execute("""
+            total = c.execute(f"SELECT COUNT(*) FROM employees e{where_sql}", params).fetchone()[0]
+            page_count = (total + self.dossier_page_size - 1) // self.dossier_page_size
+            self.dossier_page = min(self.dossier_page, max(0, page_count - 1))
+            offset = self.dossier_page * self.dossier_page_size
+            rows = c.execute(f"""
                 SELECT e.id, COALESCE(e.total_risk_index, 0),
                        (SELECT COUNT(*) FROM findings f WHERE f.employee_id = e.id),
                        e.full_name, e.birth_date, e.department,
                        e.vk_user_id, e.vk_domain, e.vk_is_closed, e.vk_last_seen,
-                       e.tg_username, e.vk_status_text
+                       e.tg_username, e.vk_status_text, e.tg_user_id
                 FROM employees e
+                {where_sql}
                 ORDER BY COALESCE(e.total_risk_index, 0) DESC, e.vk_user_id DESC NULLS LAST, e.full_name ASC
-            """)
-            rows = c.fetchall()
+                LIMIT ? OFFSET ?
+            """, (*params, self.dossier_page_size, offset)).fetchall()
             conn.close()
 
-            for r in rows:
-                emp_id, r_idx, f_cnt, full_name, bdate, dept, vk_id, vk_dom, is_cl, l_seen, tg_u, st_vk = r
-                if only_risk and r_idx == 0 and not vk_id and not tg_u:
-                    continue
-                if q and q not in (full_name or "").lower() and q not in (dept or "").lower():
-                    continue
-
+            for row in rows:
+                emp_id, risk_idx, finding_count, full_name, bdate, dept, vk_id, vk_dom, is_closed, last_seen, tg_user, status_vk, tg_user_id = row
                 vk_str = f"vk.com/{vk_dom}" if vk_dom else (f"vk.com/id{vk_id}" if vk_id else "—")
-                cl_str = "Закрыт" if is_cl else ("Открыт" if vk_id else "—")
-                tg_str = f"@{tg_u}" if tg_u else "—"
-                tags = ("high_risk",) if r_idx >= 15 else ()
-
+                cl_str = "Закрыт" if is_closed else ("Открыт" if vk_id else "—")
+                tg_str = f"@{tg_user}" if tg_user else ("Привязан" if tg_user_id else "—")
+                tags = ("high_risk",) if risk_idx >= 15 else ()
                 self.tree_dossier.insert("", tk.END, values=(
-                    emp_id, r_idx, f_cnt, (full_name or "").title(), bdate or "", dept or "",
-                    vk_str, cl_str, l_seen or "—", tg_str, st_vk or ""
+                    emp_id, risk_idx, finding_count, (full_name or "").title(), bdate or "", dept or "",
+                    vk_str, cl_str, last_seen or "—", tg_str, status_vk or ""
                 ), tags=tags)
-        except Exception:
-            pass
+
+            if total:
+                first = offset + 1
+                last = min(offset + len(rows), total)
+                self.lbl_dossier_page.config(text=f"{first}–{last} / {total}")
+            else:
+                self.lbl_dossier_page.config(text="0 сотрудников")
+            self._set_btn_enabled(self.btn_dossier_prev, self.dossier_page > 0)
+            self._set_btn_enabled(self.btn_dossier_next, self.dossier_page + 1 < page_count)
+        except Exception as exc:
+            self.log_message(f"[Интерфейс] Не удалось обновить список сотрудников: {type(exc).__name__}: {exc}")
 
     def refresh_analytics_dashboard(self):
         if not os.path.exists("monitor_state.db"):
@@ -1423,7 +1609,7 @@ class ModernMonitorApp:
 
             lines = [
                 "==========================================================================",
-                "  SENTINEL OSINT PRO — СВОДНАЯ АНАЛИТИКА И ОПЕРАТИВНАЯ ОБСТАНОВКА",
+                "  OSINT УСБ — СВОДНАЯ АНАЛИТИКА",
                 "==========================================================================",
                 f"  Всего сотрудников в базе:           {total_emp}",
                 f"  Установлено профилей ВКонтакте:     {linked_vk}",
@@ -1493,9 +1679,9 @@ class ModernMonitorApp:
         else:
             self.progress_var.set(0)
 
-        mode_names = {"vk": "СКАН ВК", "tg": "СКАН TELEGRAM", "all": "ПОЛНЫЙ СКАН (ВК + TELEGRAM)"}
+        mode_names = {"vk": "Скан VK", "tg": "Скан Telegram", "all": "Полный запуск"}
         self.lbl_status.config(text=f"Запуск модуля [{mode_names.get(mode, mode)}]...")
-        self.lbl_side_status.config(text=f"● {mode_names.get(mode, mode)}", fg="#38BDF8")
+        self.lbl_side_status.config(text=mode_names.get(mode, mode), fg=self.C_ACCENT)
         self.log_message(f"=== ЗАПУСК: {mode_names.get(mode, mode)} ===")
 
         self.worker_thread = threading.Thread(
@@ -1510,7 +1696,7 @@ class ModernMonitorApp:
             self.stop_event.set()
             self._set_btn_enabled(self.btn_stop, False)
             self.lbl_status.config(text="Остановка поиска по запросу пользователя...")
-            self.lbl_side_status.config(text="● Остановка...", fg=self.C_AMBER)
+            self.lbl_side_status.config(text="Остановка…", fg=self.C_AMBER)
             self.log_message("[!] Получена команда ОСТАНОВИТЬ. Завершаю текущую операцию...")
 
     def _run_worker(self, staff_path: str, excel_password: str, mode: str):
@@ -1530,7 +1716,9 @@ class ModernMonitorApp:
                 set(self.config.get("lemma_markers", [])),
                 self.config.get("regex_markers", []),
                 dict_paths=self.config.get("dictionaries", {}),
-                use_ocr=self.config.get("use_ocr", False)
+                use_ocr=self.config.get("use_ocr", False),
+                semantic_filter_config=self.config.get("semantic_filter", {}),
+                log_fn=self.log_message
             )
 
             if mode in ("vk", "all") and not self.stop_event.is_set():
@@ -1575,7 +1763,7 @@ class ModernMonitorApp:
         self.refresh_all_views()
         if was_stopped:
             self.lbl_status.config(text="Поиск остановлен пользователем. Прогресс сохранен.")
-            self.lbl_side_status.config(text="● Остановлено", fg=self.C_AMBER)
+            self.lbl_side_status.config(text="Остановлено", fg=self.C_AMBER)
             self.log_message("=== ПОИСК ОСТАНОВЛЕН ПОЛЬЗОВАТЕЛЕМ ===")
         else:
             if HAS_CTK:
@@ -1583,7 +1771,7 @@ class ModernMonitorApp:
             else:
                 self.progress_var.set(100)
             self.lbl_status.config(text="Проверка успешно завершена.")
-            self.lbl_side_status.config(text="● Готов к работе", fg=self.C_GREEN)
+            self.lbl_side_status.config(text="Готов к работе", fg=self.C_GREEN)
             self.log_message("=== ПРОВЕРКА ЗАВЕРШЕНА ===")
 
     def export_excel_manual(self):
