@@ -47,12 +47,21 @@
   "banned_group_ids": [],
   "lemma_markers": [],
   "regex_markers": [],
+  "semantic_filter": {
+    "enabled": true,
+    "base_url": "http://127.0.0.1:11434",
+    "model": "qwen2.5:3b",
+    "auto_start_server": true,
+    "timeout_seconds": 45,
+    "min_irrelevant_confidence": 0.85,
+    "max_calls_per_run": 100
+  },
   "telegram": {
     "enabled": true,
     "api_id": 2040,
     "api_hash": "b18441a1ff607e10a989891a5462e627",
     "proxies_file": "dictionaries/proxies.txt",
-    "use_only_private_proxies": true,
+    "use_only_private_proxies": false,
     "auto_fetch_public_proxies": true,
     "proxies": [
       "socks5://27m7LM:y61rUW@163.198.212.103:8000"

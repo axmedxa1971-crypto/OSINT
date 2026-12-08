@@ -6,6 +6,8 @@ import pymorphy3
 from PIL import Image, ExifTags
 import numpy as np
 
+from local_ai_filter import LocalSemanticFilter
+
 # Подтвержденные аббревиатуры экстремистских/террористических/деструктивных движений в ВЕРХНЕМ регистре
 CASE_SENSITIVE_ABBRS = {
     "РДЬК", "РДК", "ФБК", "ФЗПГ", "НБП", "ДПНИ", "РОНС", "АБТО", "ИГИЛ", "ИГИШ",
@@ -30,9 +32,50 @@ GENERIC_NOISE_WORDS = {
     "работа", "вакансии", "объявления", "погода", "афиша", "рецепты", "здоровье", "отдых"
 }
 
+REPORTING_CONTEXT_RE = re.compile(
+    r"\b(репортаж\w*|расследовани\w*|по данным следстви\w*|сообщает пресс-служб\w*|"
+    r"возбуждено уголовное дело|задержан\w*|обвиня\w*|осужден\w*|вынесен приговор|"
+    r"материалы дела|судебн\w* заседан\w*|разбор случа\w*|разбор инцидент\w*|"
+    r"публикаци\w* о|обсуждени\w* тем\w*|анализ пропаганд\w*|"
+    r"предупрежда\w* об опасност\w*|памятк\w* по профилактик\w*)\b",
+    re.IGNORECASE
+)
+
 BENIGN_CONTEXT_RE = re.compile(
     r"\b(профилактик\w*|горячая линия|психолог\w*|фильм\w*|сериал\w*|игра\w*|квест\w*|страйкбол\w*|пейнтбол\w*|"
     r"гороскоп\w*|астролог\w*|рецепт\w*|кулинар\w*|праздник\w*|день рождения|с днем|поздравля\w*|отпуск\w*|море|пляж|ваканси\w*|резюме)\b",
+    re.IGNORECASE
+)
+
+# Нейтральные обсуждения часто содержат те же слова, что и значимый материал.
+# Без явного призыва/инструкции такие посты не должны становиться срабатываниями.
+INFORMATIONAL_CONTEXT_RE = re.compile(
+    r"\b(новост\w*|сми|сообща\w*|сообщени\w*|по данным|заявил\w*|заявлени\w*|"
+    r"документальн\w*|художественн\w* фильм\w*|историческ\w*|архивн\w*|лекци\w*|урок\w*|"
+    r"учебник\w*|образовательн\w*|профилактик\w*|осужда\w*|предупрежда\w*|противодейств\w*|"
+    r"не поддержива\w*|не призыва\w*|цитат\w*|пересказ\w*|пароди\w*|мем\w*|юмор\w*|"
+    r"песн\w*|клип\w*|музык\w*|смотрю фильм\w*|вышел фильм\w*)\b",
+    re.IGNORECASE
+)
+
+ACTIONABLE_INTENT_RE = re.compile(
+    r"\b(?:я|мы)\s+(?!(?:не|никогда|ни\s+за\s+что)\b)(?:планирую|собираюсь|намерен|намерены|готовлю|готовим|"
+    r"хочу|хотим|поддерживаю|поддерживаем|призываю|призываем)\b.{0,50}\b"
+    r"(?:поджечь|взорвать|убить|расстрелять|напасть|изготовить|вербовать|"
+    r"организовать\s+(?:поджог|взрыв|нападение)|совершить\s+(?:поджог|теракт|нападение))\b"
+    r"|\b(?:поджигайте|подожгите|сожгите|сжигайте|взорвите|взорви|взрывайте|убей|убейте|убивай|убивайте|расстреляйте|нападайте|нападите|вступайте\s+в\s+бой)\b"
+    r"|\b(?:инструкци\w*|пошагов\w*|как\s+(?:сделать|изготовить))\b.{0,60}\b"
+    r"(?:взрывчат\w*|взрывн\w*|коктейл\w*\s+молотов\w*|наркот\w*|"
+    r"поджог\w*|оружи\w*|бомб\w*)\b"
+    r"|\b(?:купить|продам|продаю|заказать)\b.{0,40}\b"
+    r"(?:мефедрон\w*|наркот\w*|закладк\w*|героин\w*|кокаин\w*|амфетамин\w*)\b",
+    re.IGNORECASE | re.DOTALL
+)
+
+LOW_VALUE_SOCIAL_RE = re.compile(
+    r"\b(доброе утро|спокойной ночи|хорошего дня|отличного дня|с днем рождения|"
+    r"поздравляю|с праздником|как дела|всем привет|спасибо за подписк\w*|"
+    r"подписывайтесь|ставьте лайк|не забудьте лайк|отметьте друзей)\b",
     re.IGNORECASE
 )
 
@@ -202,8 +245,10 @@ def load_dictionary_file(filepath: str) -> list[str]:
 
 class ContentAnalyzer:
     def __init__(self, lemma_markers: set[str], regex_markers: list[str],
-                 dict_paths: dict = None, use_ocr: bool = False):
+                 dict_paths: dict = None, use_ocr: bool = False,
+                 semantic_filter_config: dict = None, log_fn=print):
         self.morph = pymorphy3.MorphAnalyzer()
+        self.semantic_filter = LocalSemanticFilter(semantic_filter_config, log_fn=log_fn)
 
         all_lemmas = set(w.lower() for w in lemma_markers)
         self.org_phrases = []
@@ -326,10 +371,35 @@ class ContentAnalyzer:
                     return 0, [], "Деструктивные комментарии и призывы", "Информационный"
 
         clean_text = self.normalize_text(raw_text)
+
+        # Suppress reporting, educational, cultural and ordinary social context
+        # unless the post contains a direct, non-negated intent or imperative.
+        # This prevents a source/article about an incident from being treated as
+        # endorsement merely because it contains the same key terms.
+        actionable_intent = ACTIONABLE_INTENT_RE.search(clean_text)
+        if not is_group_meta and not actionable_intent:
+            if (INFORMATIONAL_CONTEXT_RE.search(clean_text)
+                    or REPORTING_CONTEXT_RE.search(clean_text)
+                    or LOW_VALUE_SOCIAL_RE.search(clean_text)):
+                return 0, [], "Деструктивные комментарии и призывы", "Информационный"
+
         weight = 0
         triggers = []
         found_categories = set()
         strong_hit = False
+
+        # First-person violent intent, explicit imperatives, and concrete
+        # instructions/sales are high-confidence signals even in otherwise
+        # informational-looking text.
+        intent_match = actionable_intent
+        if intent_match:
+            weight += 16
+            strong_hit = True
+            triggers.append(f"ЯВНОЕ_НАМЕРЕНИЕ:{intent_match.group(0)}")
+            if re.search(r"поджечь|поджиг|подожг|сожг|взорв|убить|убей|убива|расстрел|напасть|напад|взрывчат|оружи|бомб", intent_match.group(0)):
+                found_categories.add("Диверсии и поджоги")
+            else:
+                found_categories.add("Деструктивные комментарии и призывы")
 
         # 0. Прямые оперативно значимые паттерны (экстремизм, диверсии, АУЕ, наркосбыт, суицид)
         for op_cat, op_w, op_re in OPERATIONAL_PATTERNS:
@@ -412,6 +482,22 @@ class ContentAnalyzer:
 
         primary_cat = self.resolve_primary_category(found_categories)
         severity = self.compute_severity(weight, primary_cat)
+
+        # The local model is a conservative second-stage filter for rule-based
+        # candidates only. Uncertain/model errors never erase a rule match.
+        if not is_group_meta and weight >= 12:
+            ai_result = self.semantic_filter.classify(raw_text)
+            if ai_result:
+                label = ai_result["label"]
+                confidence = ai_result["confidence"]
+                if (label == "irrelevant" and
+                        confidence >= self.semantic_filter.min_irrelevant_confidence):
+                    return 0, [], "Деструктивные комментарии и призывы", "Информационный"
+                if label == "relevant" and confidence >= 0.70:
+                    triggers.append(f"ИИ: релевантно ({confidence:.0%})")
+                else:
+                    triggers.append(f"ИИ: нужна ручная проверка ({label}, {confidence:.0%})")
+
         return weight, list(dict.fromkeys(triggers)), primary_cat, severity
 
     def extract_text_from_image_url(self, image_url: str) -> str:

@@ -2,89 +2,144 @@ import os
 import re
 import socket
 import asyncio
+import ipaddress
 import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlparse
 from datetime import datetime, timedelta
 from bs4 import BeautifulSoup
 from telethon import TelegramClient
+from telethon.errors import FloodWaitError
 from telethon.tl.types import User
-from analyzer import compute_image_phash_from_bytes, phash_similarity
+from analyzer import compute_image_phash_from_bytes, phash_similarity, INFORMATIONAL_CONTEXT_RE
 
 PUBLIC_PROXY_FEEDS = [
     ("socks5", "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt"),
     ("socks5", "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt"),
-    ("http", "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt"),
 ]
 
 
 def normalize_proxy_line(raw_line: str, default_scheme: str = "socks5") -> str:
+    """Нормализует URL, host:port, user:pass@host:port и host:port:user:pass.
+
+    Возвращает пустую строку для некорректного адреса. Учетные данные кодируются
+    как URL-компоненты, чтобы символы ``@``, ``:`` и пробелы не ломали парсер.
     """
-    Приводит любой формат платного или публичного прокси к стандартному URL виду:
-      scheme://user:pass@ip:port или scheme://ip:port
-    Поддерживает форматы популярных прокси-сервисов:
-      - socks5://login:password@1.2.3.4:1080
-      - http://login:password@1.2.3.4:8080
-      - 1.2.3.4:1080:login:password
-      - 1.2.3.4:1080@login:password
-      - login:password@1.2.3.4:1080
-      - 1.2.3.4:1080
-    """
-    s = (raw_line or "").strip().strip('"').strip("'")
-    if not s or s.startswith("#"):
-        return ""
-    if "127.0.0.1" in s or "localhost" in s:
+    value = (raw_line or "").strip().strip('"').strip("'")
+    if not value or value.startswith("#"):
         return ""
 
-    scheme = default_scheme
-    if "://" in s:
-        scheme_part, rest = s.split("://", 1)
-        scheme = scheme_part.lower().strip()
-        if scheme not in ("socks5", "socks4", "http", "https"):
-            scheme = default_scheme
-        if scheme == "https":
-            scheme = "http"
+    scheme = (default_scheme or "socks5").lower()
+    if scheme == "https":
+        scheme = "http"
+    if scheme not in ("socks5", "socks4", "http"):
+        scheme = "socks5"
+
+    if "://" in value:
+        scheme_part, address = value.split("://", 1)
+        scheme_part = scheme_part.lower().strip()
+        if scheme_part not in ("socks5", "socks4", "http", "https"):
+            return ""
+        scheme = "http" if scheme_part == "https" else scheme_part
     else:
-        rest = s
+        address = value
 
-    # Формат ip:port:user:pass (4 части через двоеточие, без @)
-    if "@" not in rest and rest.count(":") == 3:
-        parts = rest.split(":")
-        ip, port, user, pwd = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].strip()
-        if port.isdigit():
-            return f"{scheme}://{user}:{pwd}@{ip}:{port}"
+    # Legacy provider format: host:port:user:password. IPv6 URLs should use
+    # brackets and the regular URL format, e.g. socks5://[::1]:1080.
+    if "@" not in address and not address.startswith("["):
+        parts = address.split(":")
+        if len(parts) == 4 and parts[1].isdigit():
+            host, port, username, password = (part.strip() for part in parts)
+            address = f"{quote(username, safe='')}:{quote(password, safe='')}@{host}:{port}"
 
-    # Формат ip:port@user:pass
-    if "@" in rest:
-        left, right = rest.split("@", 1)
-        if ":" in left and left.split(":")[1].isdigit() and "." in left.split(":")[0]:
-            return f"{scheme}://{right}@{left}"
-        return f"{scheme}://{left}@{right}"
+    # Accept both user:pass@host:port and host:port@user:pass.
+    if "@" in address:
+        left, right = address.rsplit("@", 1)
+        right_is_host = _proxy_host_port_is_valid(right)
+        left_is_host = _proxy_host_port_is_valid(left)
+        if right_is_host and not left_is_host:
+            address = f"{left}@{right}"
+        elif left_is_host and not right_is_host:
+            address = f"{right}@{left}"
+        else:
+            # Standard URL order is credentials@host:port. Ambiguous forms
+            # are rejected rather than silently routing to the wrong endpoint.
+            return ""
 
-    return f"{scheme}://{rest}"
+    parsed = urlparse(f"{scheme}://{address}")
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    if not parsed.hostname or not port or not 1 <= port <= 65535:
+        return ""
+    if parsed.hostname.lower() == "localhost":
+        return ""
+    try:
+        if ipaddress.ip_address(parsed.hostname).is_loopback:
+            return ""
+    except ValueError:
+        pass
+
+    auth = ""
+    if parsed.username is not None:
+        auth = quote(unquote(parsed.username), safe="")
+        if parsed.password is not None:
+            auth += ":" + quote(unquote(parsed.password), safe="")
+        auth += "@"
+    host = parsed.hostname
+    if ":" in host:  # IPv6 literal
+        host = f"[{host}]"
+    return f"{scheme}://{auth}{host}:{port}"
+
+
+def _proxy_host_port_is_valid(value: str) -> bool:
+    try:
+        parsed = urlparse(f"//{value}")
+        return bool(parsed.hostname and parsed.port and 1 <= parsed.port <= 65535)
+    except ValueError:
+        return False
+
+
+def mask_proxy_url(proxy_url: str) -> str:
+    """Safe display form: never expose proxy usernames or passwords in logs/UI."""
+    try:
+        parsed = urlparse(proxy_url)
+        if not parsed.hostname or not parsed.port:
+            return "<неверный адрес прокси>"
+        host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+        return f"{parsed.scheme}://***@{host}:{parsed.port}" if parsed.username else f"{parsed.scheme}://{host}:{parsed.port}"
+    except (TypeError, ValueError):
+        return "<неверный адрес прокси>"
+
+
+def requests_proxy_url(proxy_url: str) -> str:
+    """For requests, use remote DNS with SOCKS where supported."""
+    return proxy_url.replace("socks5://", "socks5h://", 1).replace("socks4://", "socks4a://", 1)
 
 
 def test_proxy_live(proxy_url: str, timeout: float = 8.0) -> tuple[bool, str]:
-    """Проверяет реальную работоспособность платного/публичного прокси с авторизацией через HTTPS-запрос."""
+    """Проверяет туннель через прокси HTTPS-запросом (это не заменяет Telegram handshake)."""
     norm = normalize_proxy_line(proxy_url)
     if not norm:
         return False, "Неверный формат адреса прокси"
+    request_url = requests_proxy_url(norm)
     try:
         resp = requests.get(
             "https://api.ipify.org?format=json",
-            proxies={"http": norm, "https": norm},
+            proxies={"http": request_url, "https": request_url},
             timeout=timeout
         )
-        if resp.status_code == 200:
-            ip_out = resp.json().get("ip", "OK")
-            return True, f"Работает (внешний IP: {ip_out})"
-        return False, f"Ошибка HTTP {resp.status_code}"
+        resp.raise_for_status()
+        ip_out = resp.json().get("ip")
+        ipaddress.ip_address(ip_out)
+        return True, f"HTTPS через прокси работает (внешний IP: {ip_out}; Telegram проверяется отдельно)"
     except Exception as e:
-        return False, f"Нет ответа ({type(e).__name__})"
+        return False, f"Проверка не пройдена ({type(e).__name__})"
 
 
 def fetch_fresh_public_proxies(max_per_feed: int = 25, log_fn=print) -> list[str]:
-    """Подтягивает свежие публичные SOCKS5/HTTP прокси из открытых ежечасно обновляемых списков."""
+    """Подтягивает публичные SOCKS5-кандидаты из открытых обновляемых списков."""
     fetched = []
     for proto, url in PUBLIC_PROXY_FEEDS:
         try:
@@ -144,23 +199,24 @@ def load_proxy_pool(tg_config: dict, log_fn=print) -> tuple[list[str], list[str]
 
 
 def parse_telethon_proxy(proxy_url: str):
-    if not proxy_url:
-        return None
-    if "://" not in proxy_url:
-        proxy_url = "socks5://" + proxy_url
-    parsed = urlparse(proxy_url)
-    scheme = (parsed.scheme or "socks5").lower()
-    if scheme not in ("socks5", "socks4", "http"):
-        scheme = "socks5"
-    if not parsed.hostname or not parsed.port:
-        return None
+    """Build Telethon's PySocks-compatible proxy tuple; reject invalid values."""
+    norm = normalize_proxy_line(proxy_url)
+    if not norm:
+        raise ValueError("Некорректный адрес Telegram-прокси")
+    parsed = urlparse(norm)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Некорректный порт прокси") from exc
+    if not parsed.hostname or not port:
+        raise ValueError("В адресе прокси должны быть указаны host и port")
     return (
-        scheme,
+        parsed.scheme,
         parsed.hostname,
-        int(parsed.port),
-        True,
-        parsed.username,
-        parsed.password,
+        port,
+        True,  # remote DNS resolution
+        unquote(parsed.username) if parsed.username is not None else None,
+        unquote(parsed.password) if parsed.password is not None else None,
     )
 
 
@@ -201,16 +257,21 @@ def filter_alive_proxies_fast(proxy_list: list[str], max_workers: int = 20, max_
 
 # Маркеры негативного, агрессивного, дискредитирующего и протестного тона в комментариях
 NEGATIVE_COMMENT_PATTERNS = [
-    r"\b(взятк\w*|откат\w*|казнокрад\w*|беспредел\w*|мраз\w*|гнид\w*|мразот\w*|долбоеб\w*|пидор\w*|уебан\w*)\b",
-    r"\b(сдохн\w*|повесит\w*|расстрел\w*|на кол|взорват\w*|поджеч\w*|сожг\w*|сжеч\w*)\b",
-    r"\b(против власти|свергн\w* власть|майдан\w*|вооруженн\w* бунт|мятеж\w*|саботаж\w*|дискредитац\w*)\b",
+    # Only explicit violent threats/imperatives are treated as a standalone
+    # negative signal. Insults, criticism of authorities, and political terms
+    # are not enough to create a finding by themselves.
+    r"\b(убью|застрелю|расстреляю|взорву|подожгу|сожгу|повешу|нападу|"
+    r"убей|застрели|расстреляй|взорвите|подожгите|сожгите|нападайте)\b",
+    r"\b(убить|застрелить|расстрелять|взорвать|поджечь|сжечь|повесить)\s+"
+    r"(тебя|его|ее|её|их|вас|сотрудник\w*|чиновник\w*)\b",
+    r"\b(угрожаю\s+(тебе|ему|ей|им|вам)|убью\s+тебя|смерть\s+(тебе|им|вам))\b",
 ]
 NEGATIVE_COMMENT_RE = [re.compile(p, re.IGNORECASE) for p in NEGATIVE_COMMENT_PATTERNS]
 
 
 def analyze_negative_tone(text: str) -> tuple[bool, list[str]]:
-    """Определяет, содержит ли комментарий/сообщение негатив, агрессию, грубость или деструктивный подтекст."""
-    if not text or len(text.strip()) < 3:
+    """Detect explicit threats; criticism, profanity, and reported quotes are not signals."""
+    if not text or len(text.strip()) < 3 or INFORMATIONAL_CONTEXT_RE.search(text):
         return False, []
     hits = []
     for pat in NEGATIVE_COMMENT_RE:
@@ -234,8 +295,9 @@ class TelegramMonitor:
         self.check_staff_mentions = tg_config.get("check_staff_mentions", True)
         self.fallback_web_parse = tg_config.get("fallback_web_parse", True)
         self.message_limit_per_channel = int(tg_config.get("message_limit_per_channel", 80))
-        self.connect_timeout = float(tg_config.get("connect_timeout", 25.0))
-        self.request_timeout = float(tg_config.get("request_timeout", 25.0))
+        self.connect_timeout = max(5.0, float(tg_config.get("connect_timeout", 25.0)))
+        self.request_timeout = max(5.0, float(tg_config.get("request_timeout", 25.0)))
+        self.max_proxy_attempts = max(1, int(tg_config.get("max_proxy_attempts", 12)))
 
         self.analyzer = analyzer
         self.db = db
@@ -248,44 +310,71 @@ class TelegramMonitor:
     def _is_stopped(self) -> bool:
         return self.stop_event is not None and self.stop_event.is_set()
 
+    async def _wait_interruptibly(self, seconds: float):
+        deadline = asyncio.get_running_loop().time() + max(0.0, seconds)
+        while not self._is_stopped():
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(0.5, remaining))
+
     def _prepare_alive_proxies(self) -> list[str]:
         if not self.alive_proxies_cache:
             priv_list, pub_list = load_proxy_pool(self.tg_config, log_fn=self.log)
-            alive_priv = filter_alive_proxies_fast(priv_list, max_workers=15, max_check=20) if priv_list else []
+            private_check_count = min(len(priv_list), max(self.max_proxy_attempts * 4, 25))
+            alive_priv = filter_alive_proxies_fast(
+                priv_list, max_workers=15, max_check=private_check_count
+            ) if priv_list else []
             if alive_priv:
-                self.log(f"[TG-Прокси] Доступно платных/приватных прокси: {len(alive_priv)} из {len(priv_list)} (приоритет №1).")
+                self.log(f"[TG-Прокси] TCP-доступны приватные прокси: {len(alive_priv)} из проверенных {private_check_count} (приоритет №1).")
             alive_pub = []
             if pub_list:
-                self.log(f"[TG-Прокси] Проверка до 25 резервных публичных прокси из {len(pub_list)}...")
+                self.log(f"[TG-Прокси] Проверка резервных публичных прокси (до 25 из {len(pub_list)})...")
                 alive_pub = filter_alive_proxies_fast(pub_list, max_workers=20, max_check=25)
             self.alive_proxies_cache = alive_priv + alive_pub
-            self.log(f"[TG-Прокси] Отобрано рабочих прокси в очереди: {len(self.alive_proxies_cache)}")
+            self.log(f"[TG-Прокси] TCP-проверку прошли: {len(self.alive_proxies_cache)}; пригодность для Telegram будет подтверждена реальным подключением.")
         return self.alive_proxies_cache
+
+    def _allow_direct_fallback(self) -> bool:
+        """Avoid silently bypassing a configured/private proxy after proxy failure."""
+        if "allow_direct_fallback" in self.tg_config:
+            return bool(self.tg_config["allow_direct_fallback"])
+        has_configured_proxy = bool(self.tg_config.get("proxy") or self.tg_config.get("proxies"))
+        return not (self.tg_config.get("use_only_private_proxies", False) or has_configured_proxy)
 
     async def _connect_with_proxy_failover(self) -> TelegramClient | None:
         alive_proxies = self._prepare_alive_proxies()
-        # Ограничиваем число кандидатов до топ-8 самых быстрых прокси + прямое подключение
-        candidates = list(alive_proxies[:8]) + [None]
+        candidates: list[str | None] = list(alive_proxies[:self.max_proxy_attempts])
+        if self._allow_direct_fallback():
+            candidates.append(None)
+        if not candidates:
+            self.log("[TG-Прокси] Нет доступных прокси; прямое подключение запрещено. Проверьте адрес, порт, авторизацию и allow_direct_fallback.")
+            return None
 
         for idx, proxy_url in enumerate(candidates, start=1):
             if self._is_stopped():
                 return None
 
-            label = proxy_url if proxy_url else "Прямое подключение (без прокси)"
-            self.log(f"[TG] Подключение #{idx}/{len(candidates)} через: {label} (таймаут {int(self.connect_timeout)}с)...")
-            proxy_tuple = parse_telethon_proxy(proxy_url)
-
-            client = TelegramClient(
-                self.session_name,
-                int(self.api_id),
-                self.api_hash,
-                proxy=proxy_tuple,
-                connection_retries=2,
-                retry_delay=2,
-                timeout=int(self.connect_timeout),
-                request_retries=2
-            )
+            label = mask_proxy_url(proxy_url) if proxy_url else "Прямое подключение (разрешено настройкой)"
+            self.log(f"[TG] Подключение #{idx}/{len(candidates)}: {label} (таймаут {int(self.connect_timeout)}с)...")
             try:
+                proxy_tuple = parse_telethon_proxy(proxy_url) if proxy_url else None
+            except ValueError as e:
+                self.log(f"[TG-Прокси] Пропуск некорректного прокси {label}: {e}")
+                continue
+
+            client = None
+            try:
+                client = TelegramClient(
+                    self.session_name,
+                    int(self.api_id),
+                    self.api_hash,
+                    proxy=proxy_tuple,
+                    connection_retries=1,
+                    retry_delay=1,
+                    timeout=int(self.connect_timeout),
+                    request_retries=1
+                )
                 await asyncio.wait_for(client.connect(), timeout=self.connect_timeout)
                 is_auth = await asyncio.wait_for(client.is_user_authorized(), timeout=self.request_timeout)
                 if not is_auth:
@@ -305,17 +394,23 @@ class TelegramMonitor:
             except Exception as e:
                 self.log(f"[TG] Узел '{label}' недоступен ({type(e).__name__}). Переключаюсь на следующий...")
 
-            try:
-                await asyncio.wait_for(client.disconnect(), timeout=5.0)
-            except Exception:
-                pass
+            if client is not None:
+                try:
+                    await asyncio.wait_for(client.disconnect(), timeout=5.0)
+                except Exception:
+                    pass
 
         return None
 
     def _run_web_fallback(self, staff_rows: list[tuple], combined_channels: list[str]):
         self.log("[TG-Web] Запуск резервного режима сканирования открытых каналов (t.me/s/...) через прокси...")
         alive_proxies = self._prepare_alive_proxies()
-        proxy_pool = list(alive_proxies[:10]) + [""]
+        proxy_pool = list(alive_proxies[:self.max_proxy_attempts])
+        if self._allow_direct_fallback():
+            proxy_pool.append("")
+        if not proxy_pool:
+            self.log("[TG-Web] Нет доступных прокси; прямой запрос запрещен настройкой.")
+            return
 
         staff_lookup = {}
         for emp_id, first_name, last_name, full_name, birth_date in staff_rows:
@@ -337,11 +432,12 @@ class TelegramMonitor:
 
             web_url = f"https://t.me/s/{slug}"
             html = None
-            for attempt in range(min(len(proxy_pool), 6)):
+            for attempt in range(len(proxy_pool)):
                 if self._is_stopped():
                     break
                 cur_proxy = proxy_pool[(proxy_idx + attempt) % len(proxy_pool)]
-                proxies_dict = {"http": cur_proxy, "https": cur_proxy} if cur_proxy else None
+                request_proxy = requests_proxy_url(cur_proxy) if cur_proxy else ""
+                proxies_dict = {"http": request_proxy, "https": request_proxy} if request_proxy else None
                 try:
                     resp = requests.get(
                         web_url,
@@ -379,8 +475,10 @@ class TelegramMonitor:
                 text_lower = text.lower()
                 is_neg_tone, neg_hits = analyze_negative_tone(text)
                 weight, hits, category, severity = self.analyzer.evaluate_text(text, is_group_meta=False)
-                if ch_destr:
-                    weight += 20
+                # Channel reputation is context, not proof that every post is
+                # destructive. Require an independent text/threat signal first.
+                if ch_destr and (weight >= self.min_weight or is_neg_tone):
+                    weight += 5
                     hits.insert(0, f"БАЗА_КАНАЛОВ:{ch_destr}")
                     category = "Деструктивные сообщества и каналы"
                     severity = "Высокий"
@@ -397,7 +495,7 @@ class TelegramMonitor:
                             if self.db.save_finding(eid, event_uid, "Telegram (Web-лента)", msg_url, summary, ev_path, 85, category=category, severity=severity, weight=weight):
                                 self.log(f"   [+] TG-Web [{category}] {fname.title()} -> {msg_url}")
 
-                if self.check_staff_mentions:
+                if self.check_staff_mentions and (weight >= self.min_weight or is_neg_tone):
                     for fio_pair, (eid, fname) in staff_lookup.items():
                         if re.search(rf"(?<![а-яё]){re.escape(fio_pair)}(?![а-яё])", text_lower):
                             event_uid = f"tg_web_mention_{data_post.replace('/', '_')}_{eid}"
@@ -458,25 +556,44 @@ class TelegramMonitor:
 
     async def _scan_single_channel(self, client: TelegramClient, ch_clean: str,
                                    staff_lookup: dict, tg_id_lookup: dict, cutoff_date: datetime):
-        """Сканирует один канал/чат с защитой от таймаутов на получение сущности и чтение сообщений."""
+        """Сканирует канал с инкрементальным курсором и сохраняет его только после полного прохода."""
         entity = await asyncio.wait_for(client.get_entity(ch_clean), timeout=self.request_timeout)
         ch_title = getattr(entity, "title", ch_clean)
         ch_username = getattr(entity, "username", None)
+        channel_key = str(entity.id)
+        last_id = self.db.get_scan_cursor("telegram", channel_key)
+        highest_id = last_id
+        complete = False
+        iter_kwargs = {"limit": self.message_limit_per_channel}
+        if last_id:
+            iter_kwargs["min_id"] = last_id
+            self.log(f"[TG] Инкрементальная проверка {ch_title}: сообщения новее ID {last_id}.")
+        else:
+            self.log(f"[TG] Первичная проверка {ch_title}: окно до {self.days_back} дн.")
         self.log(f"[TG] Проверка канала/чата: {ch_title} ({ch_clean}, лимит {self.message_limit_per_channel} сообщ.)...")
 
-        it = client.iter_messages(entity, limit=self.message_limit_per_channel).__aiter__()
+        it = client.iter_messages(entity, **iter_kwargs).__aiter__()
         while True:
             if self._is_stopped():
                 break
             try:
                 msg = await asyncio.wait_for(it.__anext__(), timeout=self.request_timeout)
             except StopAsyncIteration:
+                complete = True
                 break
+            except FloodWaitError as exc:
+                wait_seconds = max(1, int(getattr(exc, "seconds", 1))) + 1
+                self.log(f"[TG] Сервер запросил паузу {wait_seconds} сек.; ожидаю перед продолжением.")
+                await self._wait_interruptibly(wait_seconds)
+                continue
             except (asyncio.TimeoutError, TimeoutError):
-                self.log(f"[TG] Таймаут чтения ленты канала '{ch_title}' — перехожу к следующему каналу.")
+                self.log(f"[TG] Таймаут чтения ленты канала '{ch_title}' — курсор не изменен.")
                 break
 
+            if getattr(msg, "id", None) is not None:
+                highest_id = max(highest_id, int(msg.id))
             if msg.date and msg.date < cutoff_date:
+                complete = True
                 break
             text = msg.message or ""
             if not text.strip():
@@ -494,13 +611,15 @@ class TelegramMonitor:
             is_neg_tone, neg_hits = analyze_negative_tone(text)
 
             weight, hits, category, severity = self.analyzer.evaluate_text(text, is_group_meta=False)
-            if ch_destr:
-                weight += 20
+            # A known channel/repost is context only. Do not turn an ordinary
+            # message into a finding solely because of its source.
+            if ch_destr and (weight >= self.min_weight or is_neg_tone):
+                weight += 5
                 hits.insert(0, f"БАЗА_КАНАЛОВ:{ch_destr}")
                 category = "Деструктивные сообщества и каналы"
                 severity = "Высокий"
-            if fwd_destr:
-                weight += 20
+            if fwd_destr and (weight >= self.min_weight or is_neg_tone):
+                weight += 5
                 hits.insert(0, f"РЕПОСТ_ИЗ_ДЕСТРУКТИВНОГО_КАНАЛА:{fwd_destr}")
                 category = "Деструктивные сообщества и каналы"
                 severity = "Высокий"
@@ -588,7 +707,7 @@ class TelegramMonitor:
                         self.log(f"   [+] TG [{category}] {matched_emp_name.title()} -> {msg_url}")
 
             # 3. Упоминания ФИО сотрудника ТОЛЬКО в деструктивном/негативном контексте (без нейтральной новостной хроники)
-            if self.check_staff_mentions and (weight >= self.min_weight or is_neg_tone or ch_destr):
+            if self.check_staff_mentions and (weight >= self.min_weight or is_neg_tone):
                 for fio_pair, (eid, fname) in staff_lookup.items():
                     if re.search(rf"(?<![а-яё]){re.escape(fio_pair)}(?![а-яё])", text_lower):
                         event_uid = f"tg_mention_{entity.id}_{msg.id}_{eid}"
@@ -616,6 +735,10 @@ class TelegramMonitor:
                         )
                         if is_new:
                             self.log(f"   [+] TG [{m_cat}] {fname.title()} в {ch_title} -> {msg_url}")
+
+        if complete and not self._is_stopped() and highest_id > last_id:
+            self.db.set_scan_cursor("telegram", channel_key, highest_id)
+            self.log(f"[TG] Курсор канала сохранен: {highest_id}.")
 
     async def _run_async(self, staff_rows: list[tuple]):
         if self._is_stopped():
