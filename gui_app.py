@@ -877,19 +877,56 @@ class ModernMonitorApp:
 
         self.graph_canvas = tk.Canvas(split, bg="#0B0F19", highlightthickness=1, highlightbackground=self.C_BORDER)
         self.graph_canvas.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        self.graph_canvas.bind("<Configure>", self._redraw_graph_canvas)
+        self.graph_edges = []
+
+        graph_table = tk.Frame(split, bg=self.C_CARD)
+        graph_table.grid(row=0, column=1, sticky="nsew")
+        graph_table.rowconfigure(0, weight=1)
+        graph_table.columnconfigure(0, weight=1)
 
         g_cols = ("subj", "rel", "target", "sev")
-        self.tree_graph = ttk.Treeview(split, columns=g_cols, show="headings", style="Modern.Treeview")
+        self.tree_graph = ttk.Treeview(graph_table, columns=g_cols, show="headings", style="Modern.Treeview")
         self.tree_graph.heading("subj", text="Субъект")
         self.tree_graph.heading("rel", text="Тип связи")
         self.tree_graph.heading("target", text="Связанный узел / ресурс")
         self.tree_graph.heading("sev", text="Риск")
-        self.tree_graph.column("subj", width=165)
-        self.tree_graph.column("rel", width=155)
-        self.tree_graph.column("target", width=180)
-        self.tree_graph.column("sev", width=75, anchor=tk.CENTER)
+        self.tree_graph.column("subj", width=190, minwidth=130, stretch=False)
+        self.tree_graph.column("rel", width=170, minwidth=120, stretch=False)
+        self.tree_graph.column("target", width=210, minwidth=145, stretch=False)
+        self.tree_graph.column("sev", width=82, minwidth=65, anchor=tk.CENTER, stretch=False)
         self.tree_graph.tag_configure("high_risk", background="#3B1822", foreground="#FECACA")
-        self.tree_graph.grid(row=0, column=1, sticky="nsew")
+        self.tree_graph.grid(row=0, column=0, sticky="nsew")
+        graph_y_scroll = ttk.Scrollbar(graph_table, orient=tk.VERTICAL, command=self.tree_graph.yview, style="Dark.Vertical.TScrollbar")
+        graph_x_scroll = ttk.Scrollbar(graph_table, orient=tk.HORIZONTAL, command=self.tree_graph.xview, style="Dark.Horizontal.TScrollbar")
+        self.tree_graph.configure(yscrollcommand=graph_y_scroll.set, xscrollcommand=graph_x_scroll.set)
+        graph_y_scroll.grid(row=0, column=1, sticky="ns")
+        graph_x_scroll.grid(row=1, column=0, sticky="ew")
+        self.tree_graph.bind("<Configure>", self._resize_graph_columns)
+
+    def _resize_graph_columns(self, _event=None):
+        if not hasattr(self, "tree_graph"):
+            return
+        available = max(0, self.tree_graph.winfo_width() - 20)
+        minimums = (130, 120, 145, 65)
+        if available < sum(minimums):
+            widths = minimums
+        else:
+            proportions = (0.28, 0.24, 0.35, 0.13)
+            widths = [int(available * portion) for portion in proportions]
+            widths[-1] += available - sum(widths)
+            widths = [max(minimum, width) for minimum, width in zip(minimums, widths)]
+            overflow = sum(widths) - available
+            if overflow > 0:
+                for index in (2, 1, 0):
+                    reducible = max(0, widths[index] - minimums[index])
+                    reduction = min(reducible, overflow)
+                    widths[index] -= reduction
+                    overflow -= reduction
+                    if not overflow:
+                        break
+        for column, width in zip(("subj", "rel", "target", "sev"), widths):
+            self.tree_graph.column(column, width=width)
 
     def refresh_graph_view(self):
         if not os.path.exists("monitor_state.db"):
@@ -905,50 +942,70 @@ class ModernMonitorApp:
             tags = ("high_risk",) if sev == "Высокий" else ()
             self.tree_graph.insert("", tk.END, values=(subj, rel, target, sev), tags=tags)
 
+        self.graph_edges = edges
+        self._resize_graph_columns()
+        self._redraw_graph_canvas()
+
+    def _redraw_graph_canvas(self, _event=None):
+        if not hasattr(self, "graph_canvas"):
+            return
         c = self.graph_canvas
         c.delete("all")
-        self.root.update_idletasks()
-        cw = max(c.winfo_width(), 560)
-        ch = max(c.winfo_height(), 420)
+        cw = max(c.winfo_width(), 320)
+        ch = max(c.winfo_height(), 240)
+        edges = getattr(self, "graph_edges", [])
 
         risk_edges = [e for e in edges if e[3] in ("Высокий", "Средний")][:22]
         if not risk_edges:
             risk_edges = edges[:18]
         if not risk_edges:
-            c.create_text(cw // 2, ch // 2, text="Связи появятся после привязки профилей ВК/TG или выявления эпизодов", fill="#64748B", font=("Segoe UI", 10))
+            c.create_text(
+                cw // 2, ch // 2,
+                text="Связи появятся после привязки профилей VK/Telegram или выявления материалов",
+                width=max(180, cw - 32), fill=self.C_MUTED,
+                font=("Segoe UI", 9), justify=tk.CENTER
+            )
             return
 
         subjects = list(dict.fromkeys(e[0] for e in risk_edges))[:8]
         targets = list(dict.fromkeys(e[2] for e in risk_edges if e[0] in subjects))[:16]
+        subject_label_width = max(100, int(cw * 0.30))
+        target_label_width = max(100, int(cw * 0.30))
+        subject_x = max(int(cw * 0.38), subject_label_width + 28)
+        target_x = min(int(cw * 0.66), cw - target_label_width - 24)
 
         subj_coords = {}
-        for i, s in enumerate(subjects):
-            x = int(cw * 0.24)
-            y = int((ch / (len(subjects) + 1)) * (i + 1))
-            subj_coords[s] = (x, y)
+        for i, subject in enumerate(subjects):
+            y = max(24, int((ch / (len(subjects) + 1)) * (i + 1)))
+            subj_coords[subject] = (subject_x, y)
 
         targ_coords = {}
-        for j, t in enumerate(targets):
-            x = int(cw * 0.74)
-            y = int((ch / (len(targets) + 1)) * (j + 1))
-            targ_coords[t] = (x, y)
+        for j, target in enumerate(targets):
+            y = max(20, int((ch / (len(targets) + 1)) * (j + 1)))
+            targ_coords[target] = (target_x, y)
 
         for subj, rel, target, sev, _ in risk_edges:
             if subj in subj_coords and target in targ_coords:
                 x1, y1 = subj_coords[subj]
                 x2, y2 = targ_coords[target]
-                line_col = "#EF4444" if sev == "Высокий" else ("#F59E0B" if sev == "Средний" else "#3B82F6")
+                line_col = "#EF4444" if sev == "Высокий" else ("#F59E0B" if sev == "Средний" else self.C_ACCENT)
                 c.create_line(x1, y1, x2, y2, fill=line_col, width=1.6, smooth=True)
 
-        for s, (x, y) in subj_coords.items():
-            c.create_oval(x - 10, y - 10, x + 10, y + 10, fill="#2563EB", outline="#93C5FD", width=2)
-            short_s = s[:26] + "..." if len(s) > 26 else s
-            c.create_text(x - 14, y, text=short_s, anchor=tk.E, fill="#F8FAFC", font=("Segoe UI", 8, "bold"))
+        for subject, (x, y) in subj_coords.items():
+            c.create_text(
+                x - 16, y, text=subject, anchor=tk.E,
+                width=subject_label_width, fill=self.C_TEXT,
+                font=("Segoe UI", 8, "bold"), justify=tk.RIGHT
+            )
+            c.create_oval(x - 10, y - 10, x + 10, y + 10, fill=self.C_ACCENT, outline="#93C5FD", width=2)
 
-        for t, (x, y) in targ_coords.items():
+        for target, (x, y) in targ_coords.items():
             c.create_rectangle(x - 8, y - 8, x + 8, y + 8, fill="#DC2626", outline="#FCA5A5", width=1.5)
-            short_t = t[:30] + "..." if len(t) > 30 else t
-            c.create_text(x + 14, y, text=short_t, anchor=tk.W, fill="#CBD5E1", font=("Consolas", 8))
+            c.create_text(
+                x + 14, y, text=target, anchor=tk.W,
+                width=target_label_width, fill=self.C_TEXT,
+                font=("Consolas", 8), justify=tk.LEFT
+            )
 
     # --- СТРАНИЦА 4: ЭКСПРЕСС-ПРОБИВ ОДНОЙ ЦЕЛИ ---
     def _build_page_lookup(self):
